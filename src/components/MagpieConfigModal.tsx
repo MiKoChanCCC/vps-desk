@@ -175,6 +175,10 @@ export function MagpieConfigModal({
                   </button>
                 </div>
 
+                <div className="inline-hint">
+                  注意：此处检测到的可能是 VPN 的出口 IP，它会因关闭/开启 VPN 或切换 VPN 节点而失效。
+                </div>
+
                 {detectError && (
                   <div className="inline-hint warn-text">{detectError}</div>
                 )}
