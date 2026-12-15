@@ -1,0 +1,841 @@
+use crate::models::{HotspotStatus, WireGuardConfig, WireGuardInfo};
+use serde::{Deserialize, Serialize};
+use std::fs;
+use std::path::{Path, PathBuf};
+
+pub const WG_TUNNEL_NAME: &str = "vps-desk-wg";
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct HelperResult {
+    ok: bool,
+    #[serde(default)]
+    error: String,
+    #[serde(default)]
+    ssid: String,
+    #[serde(default)]
+    note: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ActiveMeta {
+    ssid: String,
+    vps_endpoint: String,
+    vps_egress_ip: String,
+    platform_note: String,
+}
+
+fn wg_dir(data_dir: &Path) -> PathBuf {
+    data_dir.join("wireguard")
+}
+
+fn active_meta_path(data_dir: &Path) -> PathBuf {
+    wg_dir(data_dir).join("active_meta.json")
+}
+
+fn read_active_meta(data_dir: &Path) -> Option<ActiveMeta> {
+    let raw = fs::read_to_string(active_meta_path(data_dir)).ok()?;
+    serde_json::from_str(&raw).ok()
+}
+
+fn write_active_meta(data_dir: &Path, meta: &ActiveMeta) {
+    let dir = wg_dir(data_dir);
+    let _ = fs::create_dir_all(&dir);
+    if let Ok(bytes) = serde_json::to_vec_pretty(meta) {
+        let _ = fs::write(active_meta_path(data_dir), bytes);
+    }
+}
+
+fn clear_active_meta(data_dir: &Path) {
+    let _ = fs::remove_file(active_meta_path(data_dir));
+}
+
+pub fn generate_default_passphrase() -> String {
+    let raw = uuid::Uuid::new_v4().simple().to_string();
+    format!("Vps-{}", &raw[..10])
+}
+
+#[cfg(target_os = "windows")]
+mod platform {
+    use super::*;
+    use serde_json::json;
+    use std::os::windows::process::CommandExt;
+    use std::process::Command;
+
+    const CREATE_NO_WINDOW: u32 = 0x08000000;
+
+    pub fn find_wireguard_exe() -> Option<PathBuf> {
+        let candidates = [
+            PathBuf::from(r"C:\Program Files\WireGuard\wireguard.exe"),
+            PathBuf::from(r"C:\Program Files (x86)\WireGuard\wireguard.exe"),
+        ];
+        for p in candidates {
+            if p.is_file() {
+                return Some(p);
+            }
+        }
+        let out = Command::new("where.exe")
+            .arg("wireguard.exe")
+            .creation_flags(CREATE_NO_WINDOW)
+            .output()
+            .ok()?;
+        if out.status.success() {
+            let first = String::from_utf8_lossy(&out.stdout)
+                .lines()
+                .next()
+                .map(str::trim)
+                .unwrap_or("")
+                .to_string();
+            if !first.is_empty() {
+                let p = PathBuf::from(first);
+                if p.is_file() {
+                    return Some(p);
+                }
+            }
+        }
+        None
+    }
+
+    pub fn ensure_wireguard_installed(data_dir: &Path) -> Result<PathBuf, String> {
+        if let Some(exe) = find_wireguard_exe() {
+            return Ok(exe);
+        }
+        // 1. Prefer built-in winget silent install on Windows 10/11
+        let winget_ok = Command::new("winget.exe")
+            .args([
+                "install",
+                "--id",
+                "WireGuard.WireGuard",
+                "-e",
+                "--silent",
+                "--accept-package-agreements",
+                "--accept-source-agreements",
+            ])
+            .creation_flags(CREATE_NO_WINDOW)
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false);
+
+        if winget_ok {
+            for _ in 0..10 {
+                if let Some(exe) = find_wireguard_exe() {
+                    return Ok(exe);
+                }
+                std::thread::sleep(std::time::Duration::from_millis(500));
+            }
+        }
+
+        // 2. Fallback: download official WireGuard Windows installer and launch elevated
+        let dir = wg_dir(data_dir);
+        let _ = fs::create_dir_all(&dir);
+        let installer_path = dir.join("wireguard-installer.exe");
+        let dl_cmd = format!(
+            "[Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12; Invoke-WebRequest -UseBasicParsing -Uri 'https://download.wireguard.com/windows-client/wireguard-installer.exe' -OutFile '{}'",
+            installer_path.to_string_lossy().replace('\'', "''")
+        );
+        let dl_ok = Command::new("powershell.exe")
+            .args(["-NoProfile", "-NonInteractive", "-Command", &dl_cmd])
+            .creation_flags(CREATE_NO_WINDOW)
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false);
+        if dl_ok && installer_path.is_file() {
+            let run_cmd = format!(
+                "$p = Start-Process -FilePath '{}' -Verb RunAs -Wait -PassThru; exit $p.ExitCode",
+                installer_path.to_string_lossy().replace('\'', "''")
+            );
+            let _ = Command::new("powershell.exe")
+                .args(["-NoProfile", "-NonInteractive", "-Command", &run_cmd])
+                .creation_flags(CREATE_NO_WINDOW)
+                .status();
+            let _ = fs::remove_file(&installer_path);
+            for _ in 0..10 {
+                if let Some(exe) = find_wireguard_exe() {
+                    return Ok(exe);
+                }
+                std::thread::sleep(std::time::Duration::from_millis(500));
+            }
+        }
+
+        Err("自动安装本机 WireGuard 失败。请手动安装官方客户端（https://www.wireguard.com/install/ 或运行 winget install WireGuard.WireGuard）后重试。".into())
+    }
+
+    pub fn is_tunnel_running() -> bool {
+        let service_name = format!("WireGuardTunnel${WG_TUNNEL_NAME}");
+        let Ok(out) = Command::new("sc.exe")
+            .args(["query", &service_name])
+            .creation_flags(CREATE_NO_WINDOW)
+            .output()
+        else {
+            return false;
+        };
+        if !out.status.success() {
+            return false;
+        }
+        let text = String::from_utf8_lossy(&out.stdout);
+        text.contains("RUNNING")
+    }
+
+    pub fn is_hotspot_running() -> bool {
+        let script = r#"
+try {
+  $p = [Windows.Networking.Connectivity.NetworkInformation,Windows.Networking.Connectivity,ContentType=WindowsRuntime]::GetInternetConnectionProfile()
+  if (-not $p) { Write-Output 'OFF'; exit 0 }
+  $m = [Windows.Networking.NetworkOperators.NetworkOperatorTetheringManager,Windows.Networking.NetworkOperators,ContentType=WindowsRuntime]::CreateFromConnectionProfile($p)
+  if ($m.TetheringOperationalState -eq 'On') { Write-Output 'ON' } else { Write-Output 'OFF' }
+} catch {
+  Write-Output 'OFF'
+}
+"#;
+        let Ok(out) = Command::new("powershell.exe")
+            .args(["-NoProfile", "-NonInteractive", "-Command", script])
+            .creation_flags(CREATE_NO_WINDOW)
+            .output()
+        else {
+            return false;
+        };
+        String::from_utf8_lossy(&out.stdout).trim() == "ON"
+    }
+
+    fn run_elevated_powershell(script_path: &Path, input_path: &Path, result_path: &Path) -> Result<HelperResult, String> {
+        let _ = fs::remove_file(result_path);
+        let ps_launcher = format!(
+            "$p = Start-Process -FilePath 'powershell.exe' -Verb RunAs -Wait -PassThru -WindowStyle Hidden -ArgumentList @('-NoProfile','-ExecutionPolicy','Bypass','-File','{}','{}'); exit $p.ExitCode",
+            script_path.to_string_lossy().replace('\'', "''"),
+            input_path.to_string_lossy().replace('\'', "''"),
+        );
+        let status = Command::new("powershell.exe")
+            .args(["-NoProfile", "-NonInteractive", "-Command", &ps_launcher])
+            .creation_flags(CREATE_NO_WINDOW)
+            .status()
+            .map_err(|e| format!("启动管理员提权脚本失败：{e}"))?;
+
+        let _ = fs::remove_file(input_path);
+        let _ = fs::remove_file(script_path);
+
+        if !result_path.is_file() {
+            if !status.success() {
+                return Err("已取消管理员权限授权（UAC）或提权脚本未能执行。".into());
+            }
+            return Err("热点控制脚本未返回执行结果，请检查系统权限或重试。".into());
+        }
+        let raw = fs::read_to_string(result_path)
+            .map_err(|e| format!("读取热点执行结果失败：{e}"))?;
+        let _ = fs::remove_file(result_path);
+        let clean = raw.trim_start_matches('\u{feff}');
+        serde_json::from_str::<HelperResult>(clean)
+            .map_err(|e| format!("解析热点执行结果失败：{e}"))
+    }
+
+    const START_PS1: &str = r#"
+param([string]$InputPath)
+$ErrorActionPreference = 'Stop'
+$utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+$inputObj = [System.IO.File]::ReadAllText($InputPath, [System.Text.Encoding]::UTF8) | ConvertFrom-Json
+Remove-Item -LiteralPath $InputPath -Force -ErrorAction SilentlyContinue
+$ResultPath = $inputObj.resultPath
+$WgExe = $inputObj.wireguardExe
+$ConfPath = $inputObj.confPath
+$TunnelName = $inputObj.tunnelName
+$Ssid = $inputObj.ssid
+$Passphrase = $inputObj.passphrase
+
+function Write-Result($obj) {
+    $json = $obj | ConvertTo-Json -Compress
+    [System.IO.File]::WriteAllText($ResultPath, $json, $utf8NoBom)
+}
+
+Add-Type -AssemblyName System.Runtime.WindowsRuntime
+$asTaskGeneric = ([System.WindowsRuntimeSystemExtensions].GetMethods() | Where-Object {
+    $_.Name -eq 'AsTask' -and $_.GetParameters().Count -eq 1 -and $_.GetParameters()[0].ParameterType.Name -eq 'IAsyncOperation`1'
+})[0]
+$asTaskAction = ([System.WindowsRuntimeSystemExtensions].GetMethods() | Where-Object {
+    $_.Name -eq 'AsTask' -and $_.GetParameters().Count -eq 1 -and $_.GetParameters()[0].ParameterType.Name -eq 'IAsyncAction'
+})[0]
+
+function Await-WinRT($WinRtTask, $ResultType) {
+    $asTask = $asTaskGeneric.MakeGenericMethod($ResultType)
+    $netTask = $asTask.Invoke($null, @($WinRtTask))
+    $netTask.Wait(-1) | Out-Null
+    return $netTask.Result
+}
+
+function Await-WinRTAction($WinRtAction) {
+    $netTask = $asTaskAction.Invoke($null, @($WinRtAction))
+    $netTask.Wait(-1) | Out-Null
+}
+
+function Get-TetheringManager {
+    $profile = [Windows.Networking.Connectivity.NetworkInformation,Windows.Networking.Connectivity,ContentType=WindowsRuntime]::GetInternetConnectionProfile()
+    if (-not $profile) { throw "未检测到可用的本机互联网连接，无法开启移动热点。" }
+    return [Windows.Networking.NetworkOperators.NetworkOperatorTetheringManager,Windows.Networking.NetworkOperators,ContentType=WindowsRuntime]::CreateFromConnectionProfile($profile)
+}
+
+function Rollback-All {
+    try {
+        $m = New-Object -ComObject HNetCfg.HNetShare
+        foreach ($c in @($m.EnumEveryConnection)) {
+            $cfg = $m.INetSharingConfigurationForINetConnection.Invoke($c)
+            if ($cfg.SharingEnabled) { $cfg.DisableSharing() }
+        }
+    } catch {}
+    try {
+        $tm = Get-TetheringManager
+        if ($tm.TetheringOperationalState -eq 'On') {
+            $null = Await-WinRT ($tm.StopTetheringAsync()) ([Windows.Networking.NetworkOperators.NetworkOperatorTetheringOperationResult])
+        }
+    } catch {}
+    try {
+        & $WgExe /uninstalltunnelservice $TunnelName 2>$null | Out-Null
+    } catch {}
+}
+
+try {
+    # 1. Start WireGuard tunnel service cleanly
+    & $WgExe /uninstalltunnelservice $TunnelName 2>$null | Out-Null
+    Start-Sleep -Milliseconds 700
+    & $WgExe /installtunnelservice $ConfPath
+    if ($LASTEXITCODE -ne 0) {
+        throw "WireGuard 隧道服务安装失败（退出码 $LASTEXITCODE）。"
+    }
+
+    $wgAdapter = $null
+    for ($i = 0; $i -lt 30; $i++) {
+        $wgAdapter = Get-NetAdapter -Name $TunnelName -ErrorAction SilentlyContinue
+        if ($wgAdapter -and $wgAdapter.Status -eq 'Up') { break }
+        Start-Sleep -Milliseconds 500
+    }
+    if (-not $wgAdapter -or $wgAdapter.Status -ne 'Up') {
+        throw "WireGuard 虚拟网卡 ($TunnelName) 未能在 15 秒内就绪，请检查 VPS 安全组是否已放行对应 UDP 端口。"
+    }
+    Disable-NetAdapterBinding -Name $wgAdapter.Name -ComponentID ms_tcpip6 -ErrorAction SilentlyContinue | Out-Null
+
+    # 2. Configure and start Windows Mobile Hotspot
+    $tm = Get-TetheringManager
+    if ($tm.TetheringOperationalState -eq 'On') {
+        $null = Await-WinRT ($tm.StopTetheringAsync()) ([Windows.Networking.NetworkOperators.NetworkOperatorTetheringOperationResult])
+        Start-Sleep -Milliseconds 800
+    }
+    $apCfg = $tm.GetCurrentAccessPointConfiguration()
+    if ($Ssid) { $apCfg.Ssid = $Ssid }
+    if ($Passphrase) { $apCfg.Passphrase = $Passphrase }
+    Await-WinRTAction ($tm.ConfigureAccessPointAsync($apCfg))
+
+    $startRes = Await-WinRT ($tm.StartTetheringAsync()) ([Windows.Networking.NetworkOperators.NetworkOperatorTetheringOperationResult])
+    if ($startRes.Status.ToString() -ne 'Success') {
+        throw "Windows 移动热点启动失败（$($startRes.Status)）：$($startRes.AdditionalErrorMessage)。请确认本机 Wi-Fi 已打开且无线网卡支持移动热点。"
+    }
+
+    $hotspotAdapter = $null
+    for ($i = 0; $i -lt 24; $i++) {
+        $hotspotAdapter = Get-NetAdapter | Where-Object {
+            ($_.InterfaceDescription -like '*Wi-Fi Direct Virtual Adapter*' -or $_.InterfaceDescription -like '*Hosted Network*') -and $_.Status -eq 'Up'
+        } | Select-Object -First 1
+        if ($hotspotAdapter) { break }
+        Start-Sleep -Milliseconds 500
+    }
+    if (-not $hotspotAdapter) {
+        throw "移动热点已开启，但未找到激活的 Wi-Fi Direct 虚拟网卡。"
+    }
+    Disable-NetAdapterBinding -Name $hotspotAdapter.Name -ComponentID ms_tcpip6 -ErrorAction SilentlyContinue | Out-Null
+
+    # 3. Bind Windows ICS: WireGuard adapter (Public) -> Mobile Hotspot adapter (Private)
+    Set-Service -Name SharedAccess -StartupType Automatic -ErrorAction SilentlyContinue
+    Start-Service -Name SharedAccess -ErrorAction SilentlyContinue
+    Start-Sleep -Milliseconds 600
+
+    $mgr = New-Object -ComObject HNetCfg.HNetShare
+    $conns = @($mgr.EnumEveryConnection)
+    foreach ($c in $conns) {
+        $cfg = $mgr.INetSharingConfigurationForINetConnection.Invoke($c)
+        if ($cfg.SharingEnabled) { $cfg.DisableSharing() }
+    }
+    Start-Sleep -Milliseconds 400
+
+    $pubConn = $null
+    $privConn = $null
+    foreach ($c in $conns) {
+        $props = $mgr.NetConnectionProps.Invoke($c)
+        if ($props.Name -eq $wgAdapter.Name) { $pubConn = $c }
+        elseif ($props.Name -eq $hotspotAdapter.Name) { $privConn = $c }
+    }
+    if (-not $pubConn) { throw "未在网络连接共享列表中找到 WireGuard 网卡 ($($wgAdapter.Name))。" }
+    if (-not $privConn) { throw "未在网络连接共享列表中找到移动热点网卡 ($($hotspotAdapter.Name))。" }
+
+    $mgr.INetSharingConfigurationForINetConnection.Invoke($pubConn).EnableSharing(0)
+    $mgr.INetSharingConfigurationForINetConnection.Invoke($privConn).EnableSharing(1)
+
+    # 4. Probe real WireGuard handshake (up to 4s) to detect cloud security group blocks early
+    $wgCli = Join-Path (Split-Path -Parent $WgExe) 'wg.exe'
+    $handshakeOk = $false
+    if (Test-Path -LiteralPath $wgCli) {
+        for ($i = 0; $i -lt 8; $i++) {
+            $hs = (& $wgCli show $TunnelName latest-handshakes 2>$null | Out-String).Trim()
+            if ($hs -match '\s([1-9][0-9]*)\s*$') {
+                $handshakeOk = $true
+                break
+            }
+            Start-Sleep -Milliseconds 500
+        }
+    }
+
+    $finalCfg = $tm.GetCurrentAccessPointConfiguration()
+    $statusNote = if ($handshakeOk) {
+        "WireGuard 握手成功，已通过 Windows ICS 将热点流量绑定至 VPS 出口。"
+    } else {
+        "热点与本地隧道已开启，但 4 秒内未收到 VPS UDP 握手响应——若手机无法联网，请确认云厂商外部安全组已放行对应 UDP 端口。"
+    }
+    Write-Result @{
+        ok = $true
+        ssid = $finalCfg.Ssid
+        note = $statusNote
+    }
+} catch {
+    $msg = $_.Exception.Message
+    Rollback-All
+    Write-Result @{ ok = $false; error = $msg }
+}
+"#;
+
+    const STOP_PS1: &str = r#"
+param([string]$InputPath)
+$ErrorActionPreference = 'Continue'
+$utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+$inputObj = [System.IO.File]::ReadAllText($InputPath, [System.Text.Encoding]::UTF8) | ConvertFrom-Json
+Remove-Item -LiteralPath $InputPath -Force -ErrorAction SilentlyContinue
+$ResultPath = $inputObj.resultPath
+$WgExe = $inputObj.wireguardExe
+$TunnelName = $inputObj.tunnelName
+
+function Write-Result($obj) {
+    $json = $obj | ConvertTo-Json -Compress
+    [System.IO.File]::WriteAllText($ResultPath, $json, $utf8NoBom)
+}
+
+Add-Type -AssemblyName System.Runtime.WindowsRuntime
+$asTaskGeneric = ([System.WindowsRuntimeSystemExtensions].GetMethods() | Where-Object {
+    $_.Name -eq 'AsTask' -and $_.GetParameters().Count -eq 1 -and $_.GetParameters()[0].ParameterType.Name -eq 'IAsyncOperation`1'
+})[0]
+function Await-WinRT($WinRtTask, $ResultType) {
+    $asTask = $asTaskGeneric.MakeGenericMethod($ResultType)
+    $netTask = $asTask.Invoke($null, @($WinRtTask))
+    $netTask.Wait(-1) | Out-Null
+    return $netTask.Result
+}
+
+try {
+    try {
+        $mgr = New-Object -ComObject HNetCfg.HNetShare
+        foreach ($c in @($mgr.EnumEveryConnection)) {
+            $cfg = $mgr.INetSharingConfigurationForINetConnection.Invoke($c)
+            if ($cfg.SharingEnabled) { $cfg.DisableSharing() }
+        }
+    } catch {}
+
+    try {
+        $profile = [Windows.Networking.Connectivity.NetworkInformation,Windows.Networking.Connectivity,ContentType=WindowsRuntime]::GetInternetConnectionProfile()
+        if ($profile) {
+            $tm = [Windows.Networking.NetworkOperators.NetworkOperatorTetheringManager,Windows.Networking.NetworkOperators,ContentType=WindowsRuntime]::CreateFromConnectionProfile($profile)
+            if ($tm.TetheringOperationalState -eq 'On') {
+                $null = Await-WinRT ($tm.StopTetheringAsync()) ([Windows.Networking.NetworkOperators.NetworkOperatorTetheringOperationResult])
+            }
+        }
+    } catch {}
+
+    if ($WgExe -and (Test-Path -LiteralPath $WgExe)) {
+        & $WgExe /uninstalltunnelservice $TunnelName 2>$null | Out-Null
+    }
+    Write-Result @{ ok = $true; note = "已关闭移动热点与 WireGuard 隧道。" }
+} catch {
+    Write-Result @{ ok = $false; error = $_.Exception.Message }
+}
+"#;
+
+    pub fn start(
+        data_dir: &Path,
+        wg_info: &WireGuardInfo,
+        cfg: &WireGuardConfig,
+        vps_egress_ip: &str,
+    ) -> Result<HotspotStatus, String> {
+        let wg_exe = ensure_wireguard_installed(data_dir)?;
+
+        let dir = wg_dir(data_dir);
+        fs::create_dir_all(&dir).map_err(|e| format!("创建 WireGuard 目录失败：{e}"))?;
+        let conf_path = dir.join(format!("{WG_TUNNEL_NAME}.conf"));
+        fs::write(&conf_path, &wg_info.client_config)
+            .map_err(|e| format!("写入 WireGuard 配置文件失败：{e}"))?;
+
+        let script_path = dir.join("start_hotspot.ps1");
+        let input_path = dir.join("start_input.json");
+        let result_path = dir.join("start_result.json");
+        fs::write(&script_path, START_PS1)
+            .map_err(|e| format!("写入热点启动脚本失败：{e}"))?;
+        let payload = json!({
+            "wireguardExe": wg_exe.to_string_lossy(),
+            "confPath": conf_path.to_string_lossy(),
+            "tunnelName": WG_TUNNEL_NAME,
+            "ssid": cfg.ssid.trim(),
+            "passphrase": cfg.passphrase,
+            "resultPath": result_path.to_string_lossy(),
+        });
+        fs::write(&input_path, payload.to_string())
+            .map_err(|e| format!("写入热点启动参数失败：{e}"))?;
+
+        let res = run_elevated_powershell(&script_path, &input_path, &result_path)?;
+        if !res.ok {
+            let _ = fs::remove_file(&conf_path);
+            return Err(if res.error.is_empty() {
+                "启动 WireGuard 热点失败。".into()
+            } else {
+                res.error
+            });
+        }
+
+        let final_ssid = if res.ssid.is_empty() {
+            cfg.ssid.trim().to_string()
+        } else {
+            res.ssid
+        };
+        let note = if res.note.is_empty() {
+            "热点与 WireGuard 隧道均已启动。".into()
+        } else {
+            res.note
+        };
+        write_active_meta(
+            data_dir,
+            &ActiveMeta {
+                ssid: final_ssid.clone(),
+                vps_endpoint: wg_info.endpoint.clone(),
+                vps_egress_ip: vps_egress_ip.to_string(),
+                platform_note: note.clone(),
+            },
+        );
+        Ok(HotspotStatus {
+            active: true,
+            wireguard_installed: true,
+            tunnel_running: true,
+            hotspot_running: true,
+            ssid: final_ssid,
+            passphrase: cfg.passphrase.clone(),
+            vps_endpoint: wg_info.endpoint.clone(),
+            vps_egress_ip: vps_egress_ip.to_string(),
+            platform_note: note,
+        })
+    }
+
+    pub fn stop(data_dir: &Path, cfg: &WireGuardConfig) -> Result<HotspotStatus, String> {
+        let wg_exe = find_wireguard_exe();
+        let dir = wg_dir(data_dir);
+        fs::create_dir_all(&dir).map_err(|e| format!("创建 WireGuard 目录失败：{e}"))?;
+        let script_path = dir.join("stop_hotspot.ps1");
+        let input_path = dir.join("stop_input.json");
+        let result_path = dir.join("stop_result.json");
+        fs::write(&script_path, STOP_PS1)
+            .map_err(|e| format!("写入热点关闭脚本失败：{e}"))?;
+        let payload = json!({
+            "wireguardExe": wg_exe.as_ref().map(|p| p.to_string_lossy().to_string()).unwrap_or_default(),
+            "tunnelName": WG_TUNNEL_NAME,
+            "resultPath": result_path.to_string_lossy(),
+        });
+        fs::write(&input_path, payload.to_string())
+            .map_err(|e| format!("写入热点关闭参数失败：{e}"))?;
+
+        let res = run_elevated_powershell(&script_path, &input_path, &result_path)?;
+        let _ = fs::remove_file(dir.join(format!("{WG_TUNNEL_NAME}.conf")));
+        clear_active_meta(data_dir);
+        if !res.ok && !res.error.is_empty() {
+            return Err(res.error);
+        }
+        Ok(HotspotStatus {
+            active: false,
+            wireguard_installed: wg_exe.is_some(),
+            tunnel_running: false,
+            hotspot_running: false,
+            ssid: cfg.ssid.clone(),
+            passphrase: cfg.passphrase.clone(),
+            vps_endpoint: String::new(),
+            vps_egress_ip: String::new(),
+            platform_note: "热点与 WireGuard 隧道已关闭。".into(),
+        })
+    }
+}
+
+#[cfg(target_os = "macos")]
+mod platform {
+    use super::*;
+    use std::process::Command;
+
+    pub fn find_wg_quick() -> Option<PathBuf> {
+        for p in ["/opt/homebrew/bin/wg-quick", "/usr/local/bin/wg-quick"] {
+            let path = PathBuf::from(p);
+            if path.is_file() {
+                return Some(path);
+            }
+        }
+        None
+    }
+
+    pub fn find_wireguard_exe() -> Option<PathBuf> {
+        find_wg_quick()
+    }
+
+    pub fn ensure_wireguard_installed(_data_dir: &Path) -> Result<PathBuf, String> {
+        if let Some(p) = find_wg_quick() {
+            return Ok(p);
+        }
+        for brew in ["/opt/homebrew/bin/brew", "/usr/local/bin/brew"] {
+            if Path::new(brew).is_file() {
+                let ok = Command::new(brew)
+                    .args(["install", "wireguard-tools"])
+                    .status()
+                    .map(|s| s.success())
+                    .unwrap_or(false);
+                if ok {
+                    if let Some(p) = find_wg_quick() {
+                        return Ok(p);
+                    }
+                }
+            }
+        }
+        Err("未检测到 wireguard-tools（且未能通过 Homebrew 自动安装）。请在终端运行 brew install wireguard-tools 后重试。".into())
+    }
+
+    pub fn is_tunnel_running() -> bool {
+        let Ok(out) = Command::new("ifconfig").output() else {
+            return false;
+        };
+        String::from_utf8_lossy(&out.stdout).contains("10.66.66.2")
+    }
+
+    pub fn is_hotspot_running() -> bool {
+        let Ok(out) = Command::new("ifconfig").arg("bridge100").output() else {
+            return false;
+        };
+        out.status.success() && String::from_utf8_lossy(&out.stdout).contains("status: active")
+    }
+
+    fn run_osascript_admin(shell_cmd: &str) -> Result<String, String> {
+        let escaped = shell_cmd.replace('\\', "\\\\").replace('"', "\\\"");
+        let script = format!("do shell script \"{escaped}\" with administrator privileges");
+        let out = Command::new("osascript")
+            .args(["-e", &script])
+            .output()
+            .map_err(|e| format!("调用 macOS 管理员授权失败：{e}"))?;
+        if !out.status.success() {
+            let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+            return Err(if err.is_empty() {
+                "管理员授权已取消或执行失败。".into()
+            } else {
+                err
+            });
+        }
+        Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
+    }
+
+    pub fn start(
+        data_dir: &Path,
+        wg_info: &WireGuardInfo,
+        cfg: &WireGuardConfig,
+        vps_egress_ip: &str,
+    ) -> Result<HotspotStatus, String> {
+        let wg_quick = ensure_wireguard_installed(data_dir)?;
+        let dir = wg_dir(data_dir);
+        fs::create_dir_all(&dir).map_err(|e| format!("创建 WireGuard 目录失败：{e}"))?;
+        // Stage config at a space-free path with 0600 permissions because macOS app_data_dir
+        // contains "Application Support" which wg-quick may mishandle.
+        let staged_conf = PathBuf::from(format!("/tmp/{WG_TUNNEL_NAME}.conf"));
+        let staged_pf = PathBuf::from(format!("/tmp/{WG_TUNNEL_NAME}-pf.conf"));
+        {
+            use std::io::Write;
+            use std::os::unix::fs::OpenOptionsExt;
+            let mut f = fs::OpenOptions::new()
+                .write(true)
+                .create(true)
+                .truncate(true)
+                .mode(0o600)
+                .open(&staged_conf)
+                .map_err(|e| format!("写入 WireGuard 配置文件失败：{e}"))?;
+            f.write_all(wg_info.client_config.as_bytes())
+                .map_err(|e| format!("写入 WireGuard 配置文件失败：{e}"))?;
+        }
+
+        let cmd = format!(
+            "export PATH=/opt/homebrew/bin:/usr/local/bin:/usr/sbin:/sbin:/usr/bin:/bin; \
+             chmod 600 '{conf}'; \
+             '{wg}' down '{conf}' >/dev/null 2>&1 || true; \
+             '{wg}' up '{conf}'; \
+             UTUN=$(ifconfig | awk '/^utun[0-9]+:/{{i=$1; sub(\":\",\"\",i)}} /inet 10\\.66\\.66\\.2 /{{print i; exit}}'); \
+             sysctl -w net.inet.ip.forwarding=1 >/dev/null; \
+             if [ -n \"$UTUN\" ]; then \
+               printf 'nat on %s inet from bridge100:network to any -> (%s)\\npass all\\n' \"$UTUN\" \"$UTUN\" > '{pf}'; \
+               pfctl -f '{pf}' >/dev/null 2>&1 || true; \
+               pfctl -e >/dev/null 2>&1 || true; \
+             fi",
+            wg = wg_quick.to_string_lossy(),
+            conf = staged_conf.to_string_lossy(),
+            pf = staged_pf.to_string_lossy(),
+        );
+        run_osascript_admin(&cmd)?;
+
+        let hotspot_on = is_hotspot_running();
+        let note = if hotspot_on {
+            "macOS WireGuard 隧道与 pf NAT 已就绪，bridge100 互联网共享流量正通过 VPS 出口转发。".into()
+        } else {
+            "WireGuard 隧道与 pf NAT 已就绪。请在 macOS「系统设置 → 通用 → 共享 → 互联网共享」中打开 Wi-Fi 共享（建议 Mac 通过有线网口/USB 上网）以广播热点。".into()
+        };
+        write_active_meta(
+            data_dir,
+            &ActiveMeta {
+                ssid: cfg.ssid.clone(),
+                vps_endpoint: wg_info.endpoint.clone(),
+                vps_egress_ip: vps_egress_ip.to_string(),
+                platform_note: note.clone(),
+            },
+        );
+        Ok(HotspotStatus {
+            active: true,
+            wireguard_installed: true,
+            tunnel_running: true,
+            hotspot_running: hotspot_on,
+            ssid: cfg.ssid.clone(),
+            passphrase: cfg.passphrase.clone(),
+            vps_endpoint: wg_info.endpoint.clone(),
+            vps_egress_ip: vps_egress_ip.to_string(),
+            platform_note: note,
+        })
+    }
+
+    pub fn stop(data_dir: &Path, cfg: &WireGuardConfig) -> Result<HotspotStatus, String> {
+        let wg_quick = find_wg_quick();
+        let staged_conf = PathBuf::from(format!("/tmp/{WG_TUNNEL_NAME}.conf"));
+        let staged_pf = PathBuf::from(format!("/tmp/{WG_TUNNEL_NAME}-pf.conf"));
+        if let Some(ref wg) = wg_quick {
+            let cmd = format!(
+                "export PATH=/opt/homebrew/bin:/usr/local/bin:/usr/sbin:/sbin:/usr/bin:/bin; \
+                 '{wg}' down '{conf}' >/dev/null 2>&1 || true; \
+                 pfctl -f /etc/pf.conf >/dev/null 2>&1 || true",
+                wg = wg.to_string_lossy(),
+                conf = staged_conf.to_string_lossy(),
+            );
+            let _ = run_osascript_admin(&cmd);
+        }
+        let _ = fs::remove_file(&staged_conf);
+        let _ = fs::remove_file(&staged_pf);
+        clear_active_meta(data_dir);
+        Ok(HotspotStatus {
+            active: false,
+            wireguard_installed: wg_quick.is_some(),
+            tunnel_running: false,
+            hotspot_running: is_hotspot_running(),
+            ssid: cfg.ssid.clone(),
+            passphrase: cfg.passphrase.clone(),
+            vps_endpoint: String::new(),
+            vps_egress_ip: String::new(),
+            platform_note: "WireGuard 隧道与 NAT 转发已关闭。".into(),
+        })
+    }
+}
+
+#[cfg(not(any(target_os = "windows", target_os = "macos")))]
+mod platform {
+    use super::*;
+    pub fn find_wireguard_exe() -> Option<PathBuf> {
+        None
+    }
+    pub fn ensure_wireguard_installed(_data_dir: &Path) -> Result<PathBuf, String> {
+        Err("当前操作系统不支持自动安装 WireGuard 客户端。".into())
+    }
+
+    pub fn is_tunnel_running() -> bool {
+        false
+    }
+    pub fn is_hotspot_running() -> bool {
+        false
+    }
+    pub fn start(
+        _data_dir: &Path,
+        _wg_info: &WireGuardInfo,
+        _cfg: &WireGuardConfig,
+        _vps_egress_ip: &str,
+    ) -> Result<HotspotStatus, String> {
+        Err("当前操作系统不支持本机 WireGuard 热点一键启动。".into())
+    }
+    pub fn stop(_data_dir: &Path, cfg: &WireGuardConfig) -> Result<HotspotStatus, String> {
+        Ok(HotspotStatus {
+            active: false,
+            wireguard_installed: false,
+            tunnel_running: false,
+            hotspot_running: false,
+            ssid: cfg.ssid.clone(),
+            passphrase: cfg.passphrase.clone(),
+            vps_endpoint: String::new(),
+            vps_egress_ip: String::new(),
+            platform_note: String::new(),
+        })
+    }
+}
+
+pub fn get_status(data_dir: &Path, cfg: &WireGuardConfig) -> HotspotStatus {
+    let installed = platform::find_wireguard_exe().is_some();
+    let tunnel = platform::is_tunnel_running();
+    let hotspot = platform::is_hotspot_running();
+    let meta = read_active_meta(data_dir);
+    #[cfg(target_os = "macos")]
+    let active = tunnel;
+    #[cfg(not(target_os = "macos"))]
+    let active = tunnel && hotspot;
+
+    HotspotStatus {
+        active,
+        wireguard_installed: installed,
+        tunnel_running: tunnel,
+        hotspot_running: hotspot,
+        ssid: meta
+            .as_ref()
+            .map(|m| m.ssid.clone())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| cfg.ssid.clone()),
+        passphrase: cfg.passphrase.clone(),
+        vps_endpoint: meta.as_ref().map(|m| m.vps_endpoint.clone()).unwrap_or_default(),
+        vps_egress_ip: meta.as_ref().map(|m| m.vps_egress_ip.clone()).unwrap_or_default(),
+        platform_note: meta
+            .as_ref()
+            .map(|m| m.platform_note.clone())
+            .unwrap_or_default(),
+    }
+}
+
+pub fn ensure_local_wireguard_installed(data_dir: &Path) -> Result<(), String> {
+    platform::ensure_wireguard_installed(data_dir).map(|_| ())
+}
+
+pub fn start_hotspot(
+    data_dir: &Path,
+    wg_info: &WireGuardInfo,
+    cfg: &WireGuardConfig,
+    vps_egress_ip: &str,
+) -> Result<HotspotStatus, String> {
+    cfg.validate_hotspot()?;
+    platform::start(data_dir, wg_info, cfg, vps_egress_ip)
+}
+
+pub fn stop_hotspot(data_dir: &Path, cfg: &WireGuardConfig) -> Result<HotspotStatus, String> {
+    platform::stop(data_dir, cfg)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn generated_default_passphrase_satisfies_wpa2_constraints() {
+        let pass = generate_default_passphrase();
+        let cfg = WireGuardConfig {
+            listen_port: 51820,
+            ssid: "VPS-Desk-Hotspot".into(),
+            passphrase: pass,
+        };
+        assert!(cfg.validate_hotspot().is_ok());
+    }
+}
