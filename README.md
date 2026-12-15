@@ -4,7 +4,7 @@
 
 ---
 
-**教程/流程:**https://linux.do/t/topic/3359169
+教程/流程:https://linux.do/t/topic/3359169
 
 ## 自用VPS
 
