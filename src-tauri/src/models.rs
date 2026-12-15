@@ -494,7 +494,7 @@ impl RdpPreferences {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(tag = "status", rename_all = "camelCase")]
+#[serde(tag = "status", rename_all = "camelCase", rename_all_fields = "camelCase")]
 pub enum RdpLaunchOutcome {
     Launched {
         local_address: String,
@@ -511,6 +511,18 @@ pub enum RdpLaunchOutcome {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rdp_launch_outcome_matches_frontend_fields() {
+        let outcome = RdpLaunchOutcome::Launched {
+            local_address: "127.0.0.1:24567".into(),
+            username: "work".into(),
+            password_injected: true,
+        };
+        let json = serde_json::to_value(outcome).unwrap();
+        assert_eq!(json["localAddress"], "127.0.0.1:24567");
+        assert_eq!(json["passwordInjected"], true);
+    }
 
     #[test]
     fn rdp_preferences_default_matches_spec() {

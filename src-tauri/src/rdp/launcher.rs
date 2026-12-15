@@ -164,6 +164,30 @@ pub fn cleanup_windows_rdp_credential() {
     }
 }
 
+#[cfg(any(target_os = "windows", test))]
+fn mstsc_command(
+    local_address: &str,
+    prefs: &RdpPreferences,
+    password_injected: bool,
+    rdp_file: impl FnOnce() -> Result<PathBuf, String>,
+) -> Result<std::process::Command, String> {
+    let mut command = std::process::Command::new("mstsc.exe");
+    // File launches require separate resource consent. Only the file supports
+    // smart sizing, dynamic resolution and a username for manual sign-in.
+    if prefs.resize_mode != RdpResizeMode::Original || !password_injected {
+        command.arg(rdp_file()?);
+    } else {
+        command.arg(format!("/v:{local_address}"));
+        if prefs.fullscreen {
+            command.arg("/f");
+        } else {
+            command.arg(format!("/w:{}", prefs.width));
+            command.arg(format!("/h:{}", prefs.height));
+        }
+    }
+    Ok(command)
+}
+
 pub fn launch_remote_desktop(
     app_data_dir: &Path,
     profile_hash: &str,
@@ -171,26 +195,31 @@ pub fn launch_remote_desktop(
     creds: &WorkAccountInfo,
     prefs: &RdpPreferences,
 ) -> Result<RdpLaunchOutcome, String> {
-    let content = render_rdp_file(port, &creds.username, prefs)?;
-    let rdp_path = write_rdp_file(app_data_dir, profile_hash, &content)?;
+    prefs.validate()?;
+    let username = sanitize_rdp_username(&creds.username)?;
+    let rdp_file = || {
+        let content = render_rdp_file(port, username, prefs)?;
+        write_rdp_file(app_data_dir, profile_hash, &content)
+    };
+    #[cfg(not(target_os = "windows"))]
+    let rdp_path = rdp_file()?;
     let local_address = format!("127.0.0.1:{port}");
 
     #[cfg(target_os = "windows")]
     {
         let my_gen = RDP_LAUNCH_GEN.fetch_add(1, Ordering::SeqCst) + 1;
-        let injected = if !creds.password.is_empty() {
-            win_cred::write_session_rdp_credential(&creds.username, &creds.password)
-        } else {
-            false
-        };
-        let mut child = std::process::Command::new("mstsc.exe")
-            .arg(&rdp_path)
-            .spawn()
-            .map_err(|e| {
-                if should_cleanup_for_generation(my_gen, RDP_LAUNCH_GEN.load(Ordering::SeqCst)) {
+        let injected = !creds.password.is_empty()
+            && win_cred::write_session_rdp_credential(username, &creds.password);
+        let mut child = mstsc_command(&local_address, prefs, injected, rdp_file)
+            .and_then(|mut command| {
+                command
+                    .spawn()
+                    .map_err(|e| format!("无法启动 Windows 远程桌面客户端 (mstsc.exe)：{e}"))
+            })
+            .inspect_err(|_| {
+                if injected && should_cleanup_for_generation(my_gen, RDP_LAUNCH_GEN.load(Ordering::SeqCst)) {
                     cleanup_windows_rdp_credential();
                 }
-                format!("无法启动 Windows 远程桌面客户端 (mstsc.exe)：{e}")
             })?;
         if injected {
             std::thread::spawn(move || {
@@ -251,6 +280,41 @@ pub fn launch_remote_desktop(
 mod tests {
     use super::*;
     use crate::models::{RdpPreferences, RdpResizeMode};
+
+    #[test]
+    fn mstsc_uses_tunnel_without_a_file_for_windowed_and_fullscreen_sessions() {
+        let mut prefs = RdpPreferences::default();
+        let direct = |prefs: &RdpPreferences| {
+            let command = mstsc_command("127.0.0.1:49152", prefs, true, || {
+                panic!("direct launch should not write a file")
+            })
+            .unwrap();
+            assert_eq!(command.get_program(), "mstsc.exe");
+            command.get_args().map(|arg| arg.to_owned()).collect::<Vec<_>>()
+        };
+        assert_eq!(direct(&prefs), ["/v:127.0.0.1:49152", "/w:1280", "/h:800"]);
+        prefs.width = 1920;
+        prefs.height = 1080;
+        assert_eq!(direct(&prefs), ["/v:127.0.0.1:49152", "/w:1920", "/h:1080"]);
+        prefs.fullscreen = true;
+        assert_eq!(direct(&prefs), ["/v:127.0.0.1:49152", "/f"]);
+    }
+
+    #[test]
+    fn mstsc_keeps_file_settings_for_resize_modes_and_manual_sign_in() {
+        for (mode, injected) in [
+            (RdpResizeMode::Dynamic, true),
+            (RdpResizeMode::Scale, true),
+            (RdpResizeMode::Original, false),
+        ] {
+            let prefs = RdpPreferences { resize_mode: mode, ..Default::default() };
+            let command = mstsc_command("127.0.0.1:24567", &prefs, injected, || {
+                Ok(PathBuf::from("test session.rdp"))
+            })
+            .unwrap();
+            assert_eq!(command.get_args().collect::<Vec<_>>(), ["test session.rdp"]);
+        }
+    }
 
     #[test]
     fn rdp_file_uses_loopback_port_crlf_and_display_modes() {

@@ -58,6 +58,11 @@ export function RdpSettingsModal({ initial, onSave, onClose }: RdpSettingsModalP
               <option value="dynamic">动态分辨率 · 随窗口变化</option>
             </select>
           </label>
+          {resizeMode !== "original" && navigator.platform.startsWith("Win") && (
+            <div className="inline-hint">
+              此模式通过 .rdp 文件连接。如需双向复制，请在远程桌面连接提示中勾选“剪贴板”。
+            </div>
+          )}
           <label className="checkbox-row">
             <input
               type="checkbox"
