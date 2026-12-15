@@ -1094,6 +1094,16 @@ def setup_magpie(options):
             f"Magpie 网关自检失败（HTTP {last_status}）：{last_detail or '无法通过 127.0.0.1:3425 访问网关'}"
         )
 
+    if mode == "direct_ip" and shutil.which("ufw") is not None:
+        ufw_status = run(["ufw", "status"], check=False, timeout=8).stdout
+        if "Status: active" in ufw_status:
+            log(f"检测到 VPS 已启用 UFW，正在追加放行 TCP {MAGPIE_GATEWAY_PORT}…")
+            run(
+                ["ufw", "allow", f"{MAGPIE_GATEWAY_PORT}/tcp", "comment", "VPS Desk Magpie"],
+                check=False,
+                timeout=15,
+            )
+
     record = {
         "webKey": web_key,
         "webPort": MAGPIE_WEB_PORT,

@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { isValidIpOrCidr } from "../lib/deployState";
 import type { MagpieConfig, MagpieConnectionMode } from "../types/api";
 
@@ -31,12 +31,20 @@ export function MagpieConfigModal({
   );
   const [customInput, setCustomInput] = useState("");
   const [inputError, setInputError] = useState<string | null>(null);
+  const autoDetectTriggered = useRef(false);
 
   useEffect(() => {
-    if (mode === "direct_ip" && !detectedLocalIp && !detectingLocalIp) {
+    if (
+      mode === "direct_ip" &&
+      !detectedLocalIp &&
+      !detectingLocalIp &&
+      !detectError &&
+      !autoDetectTriggered.current
+    ) {
+      autoDetectTriggered.current = true;
       onDetectLocalIp();
     }
-  }, [mode, detectedLocalIp, detectingLocalIp, onDetectLocalIp]);
+  }, [mode, detectedLocalIp, detectingLocalIp, detectError, onDetectLocalIp]);
 
   useEffect(() => {
     if (detectedLocalIp) {

@@ -268,6 +268,15 @@ pub async fn start_deploy_step(
         "magpie" => {
             let cfg = req.magpie.unwrap_or_default();
             let allowed_ips = cfg.validate()?;
+            if cfg.mode != MagpieConnectionMode::SshTunnel {
+                let mut guard = state.active.lock().await;
+                if let Some(conn) = guard.as_mut() {
+                    if let Some(stale) = conn.magpie_tunnel.take() {
+                        stale.stop();
+                    }
+                }
+                state.magpie_tunnel_active.store(false, Ordering::SeqCst);
+            }
             json!({
                 "mode": cfg.mode.as_str(),
                 "allowedIps": allowed_ips,
