@@ -679,7 +679,7 @@ mod platform {
         run_osascript_admin(&cmd)?;
 
         let hotspot_on = is_hotspot_running();
-        let note = if hotspot_on {
+        let note: String = if hotspot_on {
             "macOS WireGuard 隧道与 pf NAT 已就绪，bridge100 互联网共享流量正通过 VPS 出口转发。".into()
         } else {
             "WireGuard 隧道与 pf NAT 已就绪。请在 macOS「系统设置 → 通用 → 共享 → 互联网共享」中打开 Wi-Fi 共享（建议 Mac 通过有线网口/USB 上网）以广播热点。".into()
