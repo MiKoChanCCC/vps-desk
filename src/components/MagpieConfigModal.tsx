@@ -22,6 +22,9 @@ export function MagpieConfigModal({
   onClose,
 }: MagpieConfigModalProps) {
   const [mode, setMode] = useState<MagpieConnectionMode>(initial.mode);
+  const [allowAllIps, setAllowAllIps] = useState<boolean>(
+    () => initial.mode === "direct_ip" && initial.allowedIps.length === 0
+  );
   const [includeLocalIp, setIncludeLocalIp] = useState<boolean>(() => {
     if (!detectedLocalIp) return true;
     return initial.allowedIps.length === 0 || initial.allowedIps.includes(detectedLocalIp);
@@ -90,6 +93,10 @@ export function MagpieConfigModal({
       onSave({ mode, allowedIps: [] });
       return;
     }
+    if (allowAllIps) {
+      onSave({ mode: "direct_ip", allowedIps: [] });
+      return;
+    }
     const merged: string[] = [];
     if (includeLocalIp && detectedLocalIp) {
       merged.push(detectedLocalIp);
@@ -98,6 +105,10 @@ export function MagpieConfigModal({
       if (!merged.includes(ip)) {
         merged.push(ip);
       }
+    }
+    if (merged.length === 0) {
+      setInputError("请至少勾选本机公网 IP、添加自定义 IP，或开启「对所有 IP 开放」。");
+      return;
     }
     onSave({ mode: "direct_ip", allowedIps: merged });
   }
@@ -152,88 +163,116 @@ export function MagpieConfigModal({
                   <label className="checkbox-label" style={{ margin: 0 }}>
                     <input
                       type="checkbox"
-                      checked={includeLocalIp}
-                      disabled={!detectedLocalIp}
-                      onChange={(e) => setIncludeLocalIp(e.target.checked)}
+                      checked={allowAllIps}
+                      onChange={(e) => {
+                        setAllowAllIps(e.target.checked);
+                        if (inputError) setInputError(null);
+                      }}
                     />
                     <span>
-                      自动放行当前本机公网 IP：
-                      <strong>
-                        {detectingLocalIp
-                          ? "探测中…"
-                          : detectedLocalIp || "未能自动探测"}
-                      </strong>
+                      <strong>对所有 IP 开放</strong>
+                      （本机频繁切换 VPN / 宽带 IP 的用户可开启）
                     </span>
                   </label>
-                  <button
-                    type="button"
-                    className="link-btn"
-                    disabled={detectingLocalIp}
-                    onClick={onDetectLocalIp}
-                  >
-                    {detectingLocalIp ? "探测中…" : "重新探测"}
-                  </button>
                 </div>
 
-                <div className="inline-hint">
-                  注意：此处检测到的可能是 VPN 的出口 IP，它会因关闭/开启 VPN 或切换 VPN 节点而失效。
-                </div>
-
-                {detectError && (
-                  <div className="inline-hint warn-text">{detectError}</div>
-                )}
-
-                <div className="whitelist-add">
-                  <input
-                    type="text"
-                    value={customInput}
-                    onChange={(e) => {
-                      setCustomInput(e.target.value);
-                      if (inputError) setInputError(null);
-                    }}
-                    onKeyDown={(e) => {
-                      if (e.key === "Enter") {
-                        e.preventDefault();
-                        addCustomIp();
-                      }
-                    }}
-                    placeholder="自定义添加 IP 或 CIDR 网段（如 203.0.113.5、198.51.100.0/24）"
-                  />
-                  <button
-                    type="button"
-                    className="secondary-btn small"
-                    onClick={addCustomIp}
-                  >
-                    添加 IP
-                  </button>
-                </div>
-
-                {inputError && (
-                  <div className="inline-hint warn-text">{inputError}</div>
-                )}
-
-                {customIps.length > 0 && (
-                  <div className="ip-chip-list">
-                    {customIps.map((ip) => (
-                      <span key={ip} className="ip-chip">
-                        <code>{ip}</code>
-                        <button
-                          type="button"
-                          aria-label={`移除 ${ip}`}
-                          onClick={() => removeCustomIp(ip)}
-                        >
-                          ×
-                        </button>
-                      </span>
-                    ))}
+                {allowAllIps ? (
+                  <div className="alert warn" style={{ margin: 0 }}>
+                    安全提醒：开启后将不限制来源 IP（仅凭网关密钥鉴权）。<strong>如果这样配置，请勿向任何人透露自己的 VPS IP 地址</strong>（以及网关密钥）。
                   </div>
-                )}
+                ) : (
+                  <>
+                    <div className="whitelist-row">
+                      <label className="checkbox-label" style={{ margin: 0 }}>
+                        <input
+                          type="checkbox"
+                          checked={includeLocalIp}
+                          disabled={!detectedLocalIp}
+                          onChange={(e) => {
+                            setIncludeLocalIp(e.target.checked);
+                            if (inputError) setInputError(null);
+                          }}
+                        />
+                        <span>
+                          自动放行当前本机公网 IP：
+                          <strong>
+                            {detectingLocalIp
+                              ? "探测中…"
+                              : detectedLocalIp || "未能自动探测"}
+                          </strong>
+                        </span>
+                      </label>
+                      <button
+                        type="button"
+                        className="link-btn"
+                        disabled={detectingLocalIp}
+                        onClick={onDetectLocalIp}
+                      >
+                        {detectingLocalIp ? "探测中…" : "重新探测"}
+                      </button>
+                    </div>
 
-                <div className="inline-hint">
-                  {effectiveDirectCount > 0
-                    ? `当前白名单共 ${effectiveDirectCount} 项（已自动包含 VPS 本机回环与 Docker 网桥，确保 3430 网页端可用）。`
-                    : "提示：当前未指定任何白名单 IP，将允许任意来源凭网关密钥访问（建议至少勾选本机 IP 或添加自定义 IP）。"}
-                </div>
+                    <div className="inline-hint">
+                      注意：此处检测到的可能是 VPN 的出口 IP，它会因关闭/开启 VPN 或切换 VPN 节点而失效。
+                    </div>
+
+                    {detectError && (
+                      <div className="inline-hint warn-text">{detectError}</div>
+                    )}
+
+                    <div className="whitelist-add">
+                      <input
+                        type="text"
+                        value={customInput}
+                        onChange={(e) => {
+                          setCustomInput(e.target.value);
+                          if (inputError) setInputError(null);
+                        }}
+                        onKeyDown={(e) => {
+                          if (e.key === "Enter") {
+                            e.preventDefault();
+                            addCustomIp();
+                          }
+                        }}
+                        placeholder="自定义添加 IP 或 CIDR 网段（如 203.0.113.5、198.51.100.0/24）"
+                      />
+                      <button
+                        type="button"
+                        className="secondary-btn small"
+                        onClick={addCustomIp}
+                      >
+                        添加 IP
+                      </button>
+                    </div>
+
+                    {inputError && (
+                      <div className="inline-hint warn-text">{inputError}</div>
+                    )}
+
+                    {customIps.length > 0 && (
+                      <div className="ip-chip-list">
+                        {customIps.map((ip) => (
+                          <span key={ip} className="ip-chip">
+                            <code>{ip}</code>
+                            <button
+                              type="button"
+                              aria-label={`移除 ${ip}`}
+                              onClick={() => removeCustomIp(ip)}
+                            >
+                              ×
+                            </button>
+                          </span>
+                        ))}
+                      </div>
+                    )}
+
+                    <div className="inline-hint">
+                      {effectiveDirectCount > 0
+                        ? `当前白名单共 ${effectiveDirectCount} 项（已自动包含 VPS 本机回环与 Docker 网桥，确保 3430 网页端可用）。`
+                        : "请勾选本机公网 IP、添加自定义 IP，或勾选上方「对所有 IP 开放」。"}
+                    </div>
+                  </>
+                )}
               </div>
             )}
           </label>

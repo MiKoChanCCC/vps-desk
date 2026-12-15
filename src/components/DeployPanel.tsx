@@ -103,8 +103,10 @@ export function DeployPanel({
         return `运行中 · ${modeText} · 容器内已预装 Claude Code CLI · VPS 网页端 127.0.0.1:3430`;
       }
       const extra =
-        magpieConfig.mode === "direct_ip" && magpieConfig.allowedIps.length > 0
-          ? `（白名单 ${magpieConfig.allowedIps.length} 个 IP）`
+        magpieConfig.mode === "direct_ip"
+          ? magpieConfig.allowedIps.length > 0
+            ? `（白名单 ${magpieConfig.allowedIps.length} 个 IP）`
+            : "（对所有 IP 开放）"
           : "";
       return `已选连接方案：${modeText}${extra} · 自动预装容器内 Claude Code CLI`;
     }

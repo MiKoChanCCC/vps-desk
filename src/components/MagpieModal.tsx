@@ -185,7 +185,7 @@ export function MagpieModal({
                 <code>
                   {info.allowedIps.length > 0
                     ? info.allowedIps.join(", ")
-                    : "未限制（仅靠网关密钥鉴权）"}
+                    : "对所有 IP 开放（仅凭网关密钥鉴权）"}
                 </code>
               </div>
             </div>
@@ -204,15 +204,20 @@ export function MagpieModal({
           </div>
         </div>
 
-        <div className="alert info">
+        <div className={`alert ${info.mode === "direct_ip" && info.allowedIps.length === 0 ? "warn" : "info"}`}>
           {info.mode === "tailscale" && (
             <>
               安全说明：端口 <code>{info.webPort}</code> 仅绑定 VPS 回环；容器已配置 <code>MAGPIE_ALLOW_IPS</code> 仅放行 Tailscale 网段（<code>100.64.0.0/10</code>），公网无需开放 <code>{info.gatewayPort}</code> 端口，开关机后自动连通。
             </>
           )}
-          {info.mode === "direct_ip" && (
+          {info.mode === "direct_ip" && info.allowedIps.length > 0 && (
             <>
               安全说明：端口 <code>{info.webPort}</code> 仅绑定 VPS 回环；VPS 系统内防火墙已自动放行 TCP <code>{info.gatewayPort}</code>，仅当使用阿里云 / 腾讯云 / AWS 等带外层安全组的云厂商时，才需在控制台放行（建议仅对上述白名单 IP 放行）。家庭宽带公网 IP 变动时，点击下方「切换连接方式」更新白名单并重新应用步骤 6 即可。
+            </>
+          )}
+          {info.mode === "direct_ip" && info.allowedIps.length === 0 && (
+            <>
+              安全提醒：当前已对所有 IP 开放 TCP <code>{info.gatewayPort}</code> 端口（仅凭网关密钥鉴权，端口 <code>{info.webPort}</code> 仍仅绑定 VPS 回环）。<strong>请勿向任何人透露你的 VPS IP 地址和网关密钥</strong>；仅当使用阿里云 / 腾讯云 / AWS 等带外层安全组的云厂商时，才需在控制台放行 TCP <code>{info.gatewayPort}</code>。
             </>
           )}
           {info.mode === "ssh_tunnel" && (
