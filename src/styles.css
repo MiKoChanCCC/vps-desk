@@ -309,6 +309,13 @@ button:disabled {
   gap: 12px;
 }
 
+.top-bar-tools {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
+}
+
 .top-bar-identity {
   display: flex;
   align-items: center;

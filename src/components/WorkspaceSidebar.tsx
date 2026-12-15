@@ -1,6 +1,10 @@
 import { useState } from "react";
 import { isSplitIngressEgress } from "../lib/deployState";
+import { api } from "../lib/tauri";
 import type { IpIntelligence, ServerInfo } from "../types/api";
+
+const VPS_LINK_URL = "https://www.rainyun.com/MTMxNTY4Mw==_";
+const GITHUB_LINK_URL = "https://github.com/MiKoChanCCC/vps-desk";
 
 interface WorkspaceSidebarProps {
   server: ServerInfo;
@@ -49,9 +53,27 @@ export function WorkspaceSidebar({
             {server.osName || `Ubuntu ${server.osVersion}`} · {server.architecture}
           </span>
         </div>
-        <button type="button" className="ghost-btn small" onClick={onSwitchServer}>
-          切换服务器
-        </button>
+        <div className="top-bar-tools">
+          <button
+            type="button"
+            className="ghost-btn small"
+            onClick={() => void api.openExternalUrl(VPS_LINK_URL)}
+            title={VPS_LINK_URL}
+          >
+            VPS
+          </button>
+          <button
+            type="button"
+            className="ghost-btn small"
+            onClick={() => void api.openExternalUrl(GITHUB_LINK_URL)}
+            title={GITHUB_LINK_URL}
+          >
+            GitHub
+          </button>
+          <button type="button" className="ghost-btn small" onClick={onSwitchServer}>
+            切换服务器
+          </button>
+        </div>
       </div>
 
       <div className="top-bar-cards">

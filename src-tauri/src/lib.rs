@@ -49,6 +49,7 @@ pub fn run() {
             commands::stop_wireguard_hotspot,
             commands::open_remote_desktop,
             commands::open_ssh_terminal,
+            commands::open_external_url,
         ])
         .build(tauri::generate_context!())
         .expect("error while building VPS Desk");

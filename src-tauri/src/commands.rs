@@ -649,6 +649,49 @@ pub async fn open_ssh_terminal(state: State<'_, AppState>) -> Result<(), String>
     launch_ssh_terminal(&session.host, session.port, &target_user)
 }
 
+pub fn validate_external_https_url(url: &str) -> Result<&str, String> {
+    let trimmed = url.trim();
+    if !trimmed.starts_with("https://")
+        || trimmed.len() > 512
+        || trimmed.chars().any(|c| c.is_control() || c.is_whitespace())
+    {
+        return Err("仅允许打开有效的 HTTPS 链接。".into());
+    }
+    Ok(trimmed)
+}
+
+#[tauri::command]
+pub async fn open_external_url(url: String) -> Result<(), String> {
+    let clean = validate_external_https_url(&url)?;
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x08000000;
+        std::process::Command::new("rundll32.exe")
+            .args(["url.dll,FileProtocolHandler", clean])
+            .creation_flags(CREATE_NO_WINDOW)
+            .spawn()
+            .map_err(|e| format!("无法打开默认浏览器：{e}"))?;
+        Ok(())
+    }
+    #[cfg(target_os = "macos")]
+    {
+        std::process::Command::new("/usr/bin/open")
+            .arg(clean)
+            .spawn()
+            .map_err(|e| format!("无法打开默认浏览器：{e}"))?;
+        Ok(())
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    {
+        std::process::Command::new("xdg-open")
+            .arg(clean)
+            .spawn()
+            .map_err(|e| format!("无法打开默认浏览器：{e}"))?;
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -700,5 +743,14 @@ mod tests {
         };
         assert!(state.profiles.save_rdp_preferences(&bad).is_err());
         assert!(!state.has_active_tunnel_sync());
+    }
+
+    #[test]
+    fn validate_external_https_url_allows_clean_https_and_rejects_other_schemes() {
+        assert!(validate_external_https_url("https://www.rainyun.com/MTMxNTY4Mw==_").is_ok());
+        assert!(validate_external_https_url("https://github.com/MiKoChanCCC/vps-desk").is_ok());
+        assert!(validate_external_https_url("http://example.com").is_err());
+        assert!(validate_external_https_url("file:///etc/passwd").is_err());
+        assert!(validate_external_https_url("https://example.com/a b").is_err());
     }
 }

@@ -51,6 +51,7 @@ export const api = {
   stopWireGuardHotspot: () => invoke<HotspotStatus>("stop_wireguard_hotspot"),
   openRemoteDesktop: () => invoke<RdpLaunchOutcome>("open_remote_desktop"),
   openSshTerminal: () => invoke<void>("open_ssh_terminal"),
+  openExternalUrl: (url: string) => invoke<void>("open_external_url", { url }),
   onDeployLog: (cb: (event: DeployLogEvent) => void): Promise<UnlistenFn> =>
     listen<DeployLogEvent>("deploy-log", (e) => cb(e.payload)),
 };
