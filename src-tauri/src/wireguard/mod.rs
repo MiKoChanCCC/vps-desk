@@ -56,6 +56,20 @@ pub fn generate_default_passphrase() -> String {
     format!("Vps-{}", &raw[..10])
 }
 
+pub(crate) fn extract_endpoint_ipv4(endpoint: &str) -> Option<String> {
+    let trimmed = endpoint.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let host = if let Some(rest) = trimmed.strip_prefix('[') {
+        rest.split(']').next()?
+    } else {
+        trimmed.split(':').next()?
+    };
+    let addr: std::net::Ipv4Addr = host.trim().parse().ok()?;
+    Some(addr.to_string())
+}
+
 #[cfg(target_os = "windows")]
 mod platform {
     use super::*;
@@ -306,6 +320,7 @@ $LogPath = $inputObj.logPath
 $WgExe = $inputObj.wireguardExe
 $ConfPath = $inputObj.confPath
 $TunnelName = $inputObj.tunnelName
+$EndpointIp = $inputObj.endpointIp
 $Ssid = $inputObj.ssid
 $Passphrase = $inputObj.passphrase
 $WgServiceName = "WireGuardTunnel`$$TunnelName"
@@ -316,6 +331,44 @@ function Add-Trace($msg) {
     $script:TraceLines.Add($line) | Out-Null
     if ($LogPath) {
         try { [System.IO.File]::WriteAllLines($LogPath, $script:TraceLines.ToArray(), $utf8NoBom) } catch {}
+    }
+}
+
+function Remove-EndpointBypassRoute($epIp) {
+    if (-not $epIp) { return }
+    try {
+        Remove-NetRoute -DestinationPrefix "$epIp/32" -Confirm:$false -ErrorAction SilentlyContinue | Out-Null
+    } catch {}
+}
+
+function Add-EndpointBypassRoute($epIp) {
+    if (-not $epIp) { return }
+    Remove-EndpointBypassRoute $epIp
+    $routes = Get-NetRoute -DestinationPrefix '0.0.0.0/0' -ErrorAction SilentlyContinue |
+        Where-Object {
+            $_.InterfaceAlias -ne $TunnelName -and
+            $_.NextHop -and $_.NextHop -ne '0.0.0.0' -and
+            $_.NextHop -notlike '198.18.*' -and
+            $_.InterfaceAlias -notlike '*Tailscale*' -and
+            $_.InterfaceAlias -notlike '*WireGuard*' -and
+            $_.InterfaceAlias -notlike '*ZeroTier*'
+        } | Sort-Object { $_.RouteMetric + $_.InterfaceMetric }
+    $phys = $null
+    foreach ($r in @($routes)) {
+        $ad = Get-NetAdapter -InterfaceIndex $r.InterfaceIndex -ErrorAction SilentlyContinue
+        if ($ad -and $ad.Status -eq 'Up' -and $ad.InterfaceDescription -notlike '*Meta*' -and $ad.InterfaceDescription -notlike '*Wintun*' -and $ad.InterfaceDescription -notlike '*TAP-*' -and $ad.InterfaceDescription -notlike '*Tunnel*') {
+            $phys = $r
+            break
+        }
+    }
+    if (-not $phys) {
+        $phys = @($routes) | Select-Object -First 1
+    }
+    if ($phys) {
+        Add-Trace "Adding endpoint bypass route $epIp/32 -> $($phys.NextHop) via $($phys.InterfaceAlias) (ifIndex=$($phys.InterfaceIndex))"
+        New-NetRoute -DestinationPrefix "$epIp/32" -InterfaceIndex $phys.InterfaceIndex -NextHop $phys.NextHop -RouteMetric 1 -PolicyStore ActiveStore -ErrorAction SilentlyContinue | Out-Null
+    } else {
+        Add-Trace "Warning: no physical default route found for endpoint bypass ($epIp)"
     }
 }
 
@@ -479,6 +532,7 @@ function Rollback-All {
     try {
         Uninstall-WgTunnelIfPresent
     } catch {}
+    Remove-EndpointBypassRoute $EndpointIp
     try {
         $tm = if ($script:TetheringMgr) { $script:TetheringMgr } else { Get-TetheringManager }
         if ($tm -and $tm.TetheringOperationalState -eq 'On') {
@@ -499,6 +553,10 @@ try {
         }
     } catch {}
     Uninstall-WgTunnelIfPresent
+
+    # Add /32 physical bypass route for VPS Endpoint IP BEFORE starting WireGuard,
+    # otherwise AllowedIPs=0.0.0.0/1,128.0.0.0/1 routes WireGuard UDP handshake back into itself (routing loop)!
+    Add-EndpointBypassRoute $EndpointIp
 
     # 1. Start WireGuard tunnel service FIRST so Windows registers its ConnectionProfile
     Add-Trace "Installing WireGuard tunnel service"
@@ -678,6 +736,7 @@ Remove-Item -LiteralPath $InputPath -Force -ErrorAction SilentlyContinue
 $ResultPath = $inputObj.resultPath
 $WgExe = $inputObj.wireguardExe
 $TunnelName = $inputObj.tunnelName
+$EndpointIp = $inputObj.endpointIp
 
 function Write-Result($obj) {
     $json = $obj | ConvertTo-Json -Compress
@@ -708,6 +767,9 @@ try {
     if ($WgExe -and (Test-Path -LiteralPath $WgExe) -and (Get-Service -Name $svcName -ErrorAction SilentlyContinue)) {
         & $WgExe /uninstalltunnelservice $TunnelName 2>&1 | Out-Null
         Start-Sleep -Milliseconds 500
+    }
+    if ($EndpointIp) {
+        Remove-NetRoute -DestinationPrefix "$EndpointIp/32" -Confirm:$false -ErrorAction SilentlyContinue | Out-Null
     }
 
     try {
@@ -750,10 +812,12 @@ try {
         let log_path = dir.join("last_start.log");
         write_ps1_utf8_bom(&script_path, START_PS1)
             .map_err(|e| format!("写入热点启动脚本失败：{e}"))?;
+        let endpoint_ip = extract_endpoint_ipv4(&wg_info.endpoint).unwrap_or_default();
         let payload = json!({
             "wireguardExe": wg_exe.to_string_lossy(),
             "confPath": conf_path.to_string_lossy(),
             "tunnelName": WG_TUNNEL_NAME,
+            "endpointIp": endpoint_ip,
             "ssid": cfg.ssid.trim(),
             "passphrase": cfg.passphrase,
             "resultPath": result_path.to_string_lossy(),
@@ -813,9 +877,13 @@ try {
         let result_path = dir.join("stop_result.json");
         write_ps1_utf8_bom(&script_path, STOP_PS1)
             .map_err(|e| format!("写入热点关闭脚本失败：{e}"))?;
+        let saved_endpoint_ip = read_active_meta(data_dir)
+            .and_then(|m| extract_endpoint_ipv4(&m.vps_endpoint))
+            .unwrap_or_default();
         let payload = json!({
             "wireguardExe": wg_exe.as_ref().map(|p| p.to_string_lossy().to_string()).unwrap_or_default(),
             "tunnelName": WG_TUNNEL_NAME,
+            "endpointIp": saved_endpoint_ip,
             "resultPath": result_path.to_string_lossy(),
         });
         fs::write(&input_path, payload.to_string())
@@ -943,10 +1011,20 @@ mod platform {
                 .map_err(|e| format!("写入 WireGuard 配置文件失败：{e}"))?;
         }
 
+        let endpoint_ip = extract_endpoint_ipv4(&wg_info.endpoint).unwrap_or_default();
+        let route_add = if endpoint_ip.is_empty() {
+            String::new()
+        } else {
+            format!(
+                "GW=$(route -n get default 2>/dev/null | awk '/gateway:/{{print $2; exit}}'); \
+                 if [ -n \"$GW\" ]; then route -n delete -host '{endpoint_ip}' >/dev/null 2>&1 || true; route -n add -host '{endpoint_ip}' \"$GW\" >/dev/null 2>&1 || true; fi; "
+            )
+        };
         let cmd = format!(
             "export PATH=/opt/homebrew/bin:/usr/local/bin:/usr/sbin:/sbin:/usr/bin:/bin; \
              chmod 600 '{conf}'; \
              '{wg}' down '{conf}' >/dev/null 2>&1 || true; \
+             {route_add}\
              '{wg}' up '{conf}'; \
              UTUN=$(ifconfig | awk '/^utun[0-9]+:/{{i=$1; sub(\":\",\"\",i)}} /inet 10\\.66\\.66\\.2 /{{print i; exit}}'); \
              sysctl -w net.inet.ip.forwarding=1 >/dev/null; \
@@ -960,6 +1038,7 @@ mod platform {
             wg = wg_quick.to_string_lossy(),
             conf = staged_conf.to_string_lossy(),
             pf = staged_pf.to_string_lossy(),
+            route_add = route_add,
         );
         run_osascript_admin(&cmd)?;
 
@@ -995,15 +1074,25 @@ mod platform {
         let wg_quick = find_wg_quick();
         let staged_conf = PathBuf::from(format!("/tmp/{WG_TUNNEL_NAME}.conf"));
         let staged_pf = PathBuf::from(format!("/tmp/{WG_TUNNEL_NAME}-pf.conf"));
+        let saved_endpoint_ip = read_active_meta(data_dir)
+            .and_then(|m| extract_endpoint_ipv4(&m.vps_endpoint))
+            .unwrap_or_default();
+        let route_del = if saved_endpoint_ip.is_empty() {
+            String::new()
+        } else {
+            format!("route -n delete -host '{saved_endpoint_ip}' >/dev/null 2>&1 || true; ")
+        };
         if let Some(ref wg) = wg_quick {
             let cmd = format!(
                 "export PATH=/opt/homebrew/bin:/usr/local/bin:/usr/sbin:/sbin:/usr/bin:/bin; \
                  '{wg}' down '{conf}' >/dev/null 2>&1 || true; \
+                 {route_del}\
                  pfctl -f /etc/pf.conf >/dev/null 2>&1 || true; \
                  rm -f '{pf}'",
                 wg = wg.to_string_lossy(),
                 conf = staged_conf.to_string_lossy(),
                 pf = staged_pf.to_string_lossy(),
+                route_del = route_del,
             );
             let _ = run_osascript_admin(&cmd);
         }
@@ -1124,6 +1213,17 @@ mod tests {
             passphrase: pass,
         };
         assert!(cfg.validate_hotspot().is_ok());
+    }
+
+    #[test]
+    fn extract_endpoint_ipv4_parses_host_port_and_rejects_invalid() {
+        assert_eq!(
+            extract_endpoint_ipv4("203.236.144.19:51820").as_deref(),
+            Some("203.236.144.19")
+        );
+        assert_eq!(extract_endpoint_ipv4("203.236.144.19").as_deref(), Some("203.236.144.19"));
+        assert_eq!(extract_endpoint_ipv4("example.com:51820"), None);
+        assert_eq!(extract_endpoint_ipv4(""), None);
     }
 
     #[cfg(target_os = "windows")]
