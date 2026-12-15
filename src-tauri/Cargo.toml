@@ -1,6 +1,6 @@
 [package]
 name = "vps-desk"
-version = "0.1.1"
+version = "0.1.2"
 description = "Cross-platform Ubuntu VPS environment provisioning and SSH-tunneled Remote Desktop client"
 authors = ["VPS Desk Contributors"]
 license = "MIT"
