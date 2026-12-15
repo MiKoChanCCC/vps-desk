@@ -297,16 +297,104 @@ $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
 $inputObj = [System.IO.File]::ReadAllText($InputPath, [System.Text.Encoding]::UTF8) | ConvertFrom-Json
 Remove-Item -LiteralPath $InputPath -Force -ErrorAction SilentlyContinue
 $ResultPath = $inputObj.resultPath
+$LogPath = $inputObj.logPath
 $WgExe = $inputObj.wireguardExe
 $ConfPath = $inputObj.confPath
 $TunnelName = $inputObj.tunnelName
 $Ssid = $inputObj.ssid
 $Passphrase = $inputObj.passphrase
 $WgServiceName = "WireGuardTunnel`$$TunnelName"
+$script:TraceLines = New-Object System.Collections.Generic.List[string]
+
+function Add-Trace($msg) {
+    $line = "$(Get-Date -Format 'HH:mm:ss.fff') $msg"
+    $script:TraceLines.Add($line) | Out-Null
+    if ($LogPath) {
+        try { [System.IO.File]::WriteAllLines($LogPath, $script:TraceLines.ToArray(), $utf8NoBom) } catch {}
+    }
+}
 
 function Write-Result($obj) {
     $json = $obj | ConvertTo-Json -Compress
     [System.IO.File]::WriteAllText($ResultPath, $json, $utf8NoBom)
+}
+
+function Disable-Ipv6IfEnabled($adapterName) {
+    try {
+        $b = Get-NetAdapterBinding -Name $adapterName -ComponentID ms_tcpip6 -ErrorAction SilentlyContinue
+        if ($b -and $b.Enabled) {
+            Disable-NetAdapterBinding -Name $adapterName -ComponentID ms_tcpip6 -ErrorAction SilentlyContinue | Out-Null
+            Start-Sleep -Milliseconds 500
+        }
+    } catch {}
+}
+
+function Clear-AllIcsState {
+    try {
+        $m = New-Object -ComObject HNetCfg.HNetShare
+        foreach ($c in @($m.EnumEveryConnection)) {
+            try {
+                $cfg = $m.INetSharingConfigurationForINetConnection.Invoke($c)
+                if ($cfg.SharingEnabled) { $cfg.DisableSharing() }
+            } catch {}
+        }
+    } catch {}
+    try {
+        $wmiProps = Get-WmiObject -Namespace 'root\Microsoft\HomeNet' -Class 'HNet_ConnectionProperties' -ErrorAction SilentlyContinue
+        foreach ($p in @($wmiProps)) {
+            if ($p.IsIcsPublic -or $p.IsIcsPrivate) {
+                $p.IsIcsPublic = $false
+                $p.IsIcsPrivate = $false
+                $p.Put() | Out-Null
+            }
+        }
+    } catch {}
+}
+
+function Find-ShareConnections($pubGuid, $pubName, $privGuid, $privName) {
+    for ($attempt = 0; $attempt -lt 16; $attempt++) {
+        $mgr = New-Object -ComObject HNetCfg.HNetShare
+        $pubConn = $null
+        $privConn = $null
+        foreach ($c in @($mgr.EnumEveryConnection)) {
+            try {
+                $props = $mgr.NetConnectionProps.Invoke($c)
+                if (($pubGuid -and $props.Guid -ieq $pubGuid) -or (-not $pubConn -and $props.Name -eq $pubName)) {
+                    $pubConn = $c
+                } elseif (($privGuid -and $props.Guid -ieq $privGuid) -or (-not $privConn -and $props.Name -eq $privName)) {
+                    $privConn = $c
+                }
+            } catch {}
+        }
+        if ($pubConn -and $privConn) {
+            return @{ mgr = $mgr; pub = $pubConn; priv = $privConn }
+        }
+        Start-Sleep -Milliseconds 500
+    }
+    return $null
+}
+
+function Bind-IcsPair($pubGuid, $pubName, $privGuid, $privName, [bool]$privateFirst) {
+    $found = Find-ShareConnections $pubGuid $pubName $privGuid $privName
+    if (-not $found) {
+        throw "未在网络连接共享列表中同时找到 WireGuard 网卡 ($pubName) 与移动热点网卡 ($privName)。"
+    }
+    $mgr = $found.mgr
+    $pubCfg = $mgr.INetSharingConfigurationForINetConnection.Invoke($found.pub)
+    $privCfg = $mgr.INetSharingConfigurationForINetConnection.Invoke($found.priv)
+    if ($privateFirst) {
+        Add-Trace "EnableSharing(1) on Private ($privName)"
+        $privCfg.EnableSharing(1)
+        Start-Sleep -Milliseconds 300
+        Add-Trace "EnableSharing(0) on Public ($pubName)"
+        $pubCfg.EnableSharing(0)
+    } else {
+        Add-Trace "EnableSharing(0) on Public ($pubName)"
+        $pubCfg.EnableSharing(0)
+        Start-Sleep -Milliseconds 300
+        Add-Trace "EnableSharing(1) on Private ($privName)"
+        $privCfg.EnableSharing(1)
+    }
 }
 
 function Invoke-Native($ExePath, [string[]]$ArgList) {
@@ -376,6 +464,7 @@ function Rollback-All {
 }
 
 try {
+    Add-Trace "Start hotspot flow (tunnel=$TunnelName)"
     # 1. Start Windows Mobile Hotspot FIRST while the physical internet profile is untouched
     #    (Starting WireGuard first with 0.0.0.0/1 can cause GetInternetConnectionProfile() to return null or the WG adapter.)
     Uninstall-WgTunnelIfPresent
@@ -383,6 +472,7 @@ try {
     $tm = Get-TetheringManager
     $script:TetheringMgr = $tm
     if ($tm.TetheringOperationalState -eq 'On') {
+        Add-Trace "Stopping existing Mobile Hotspot before reconfiguring"
         $null = Await-WinRT ($tm.StopTetheringAsync()) ([Windows.Networking.NetworkOperators.NetworkOperatorTetheringOperationResult])
         Start-Sleep -Milliseconds 800
     }
@@ -391,6 +481,7 @@ try {
     if ($Passphrase) { $apCfg.Passphrase = $Passphrase }
     Await-WinRTAction ($tm.ConfigureAccessPointAsync($apCfg))
 
+    Add-Trace "Starting Windows Mobile Hotspot"
     $startRes = Await-WinRT ($tm.StartTetheringAsync()) ([Windows.Networking.NetworkOperators.NetworkOperatorTetheringOperationResult])
     if ($startRes.Status.ToString() -ne 'Success') {
         throw "Windows 移动热点启动失败（$($startRes.Status)）：$($startRes.AdditionalErrorMessage)。请确认本机 Wi-Fi 已打开且无线网卡支持移动热点。"
@@ -407,9 +498,11 @@ try {
     if (-not $hotspotAdapter) {
         throw "移动热点已开启，但未找到激活的 Wi-Fi Direct 虚拟网卡。"
     }
-    Disable-NetAdapterBinding -Name $hotspotAdapter.Name -ComponentID ms_tcpip6 -ErrorAction SilentlyContinue | Out-Null
+    Add-Trace "Hotspot adapter ready: $($hotspotAdapter.Name) $($hotspotAdapter.InterfaceGuid)"
+    Disable-Ipv6IfEnabled $hotspotAdapter.Name
 
     # 2. Start WireGuard tunnel service cleanly
+    Add-Trace "Installing WireGuard tunnel service"
     $installRes = Invoke-Native $WgExe @('/installtunnelservice', $ConfPath)
     if ($installRes.code -ne 0) {
         $detail = if ($installRes.output) { "：$($installRes.output)" } else { "" }
@@ -425,33 +518,61 @@ try {
     if (-not $wgAdapter -or $wgAdapter.Status -ne 'Up') {
         throw "WireGuard 虚拟网卡 ($TunnelName) 未能在 15 秒内就绪，请检查 VPS 安全组是否已放行对应 UDP 端口。"
     }
-    Disable-NetAdapterBinding -Name $wgAdapter.Name -ComponentID ms_tcpip6 -ErrorAction SilentlyContinue | Out-Null
+    Add-Trace "WireGuard adapter ready: $($wgAdapter.Name) $($wgAdapter.InterfaceGuid)"
+    Disable-Ipv6IfEnabled $wgAdapter.Name
 
-    # 3. Bind Windows ICS: WireGuard adapter (Public) -> Mobile Hotspot adapter (Private)
+    # 3. Bind Windows ICS: WireGuard adapter (Public=0) -> Mobile Hotspot adapter (Private=1)
+    Add-Trace "Preparing SharedAccess service and clearing stale ICS state"
     Set-Service -Name SharedAccess -StartupType Automatic -ErrorAction SilentlyContinue
     Start-Service -Name SharedAccess -ErrorAction SilentlyContinue
     Start-Sleep -Milliseconds 600
+    Clear-AllIcsState
+    Start-Sleep -Milliseconds 600
 
-    $mgr = New-Object -ComObject HNetCfg.HNetShare
-    $conns = @($mgr.EnumEveryConnection)
-    foreach ($c in $conns) {
-        $cfg = $mgr.INetSharingConfigurationForINetConnection.Invoke($c)
-        if ($cfg.SharingEnabled) { $cfg.DisableSharing() }
+    $icsBound = $false
+    $icsErrors = New-Object System.Collections.Generic.List[string]
+    try {
+        Add-Trace "ICS attempt 1: Private(1) -> Public(0)"
+        Bind-IcsPair $wgAdapter.InterfaceGuid $wgAdapter.Name $hotspotAdapter.InterfaceGuid $hotspotAdapter.Name $true
+        $icsBound = $true
+    } catch {
+        $icsErrors.Add("策略1(Private->Public): $($_.Exception.Message)") | Out-Null
+        Add-Trace "ICS attempt 1 failed: $($_.Exception.Message)"
     }
-    Start-Sleep -Milliseconds 400
 
-    $pubConn = $null
-    $privConn = $null
-    foreach ($c in $conns) {
-        $props = $mgr.NetConnectionProps.Invoke($c)
-        if ($props.Name -eq $wgAdapter.Name) { $pubConn = $c }
-        elseif ($props.Name -eq $hotspotAdapter.Name) { $privConn = $c }
+    if (-not $icsBound) {
+        Add-Trace "Resetting SharedAccess service and retrying ICS"
+        Clear-AllIcsState
+        try { Restart-Service -Name SharedAccess -Force -ErrorAction SilentlyContinue } catch {}
+        Start-Sleep -Milliseconds 1200
+        try {
+            Add-Trace "ICS attempt 2: Private(1) -> Public(0) after SharedAccess restart"
+            Bind-IcsPair $wgAdapter.InterfaceGuid $wgAdapter.Name $hotspotAdapter.InterfaceGuid $hotspotAdapter.Name $true
+            $icsBound = $true
+        } catch {
+            $icsErrors.Add("策略2(重启ICS+Private->Public): $($_.Exception.Message)") | Out-Null
+            Add-Trace "ICS attempt 2 failed: $($_.Exception.Message)"
+        }
     }
-    if (-not $pubConn) { throw "未在网络连接共享列表中找到 WireGuard 网卡 ($($wgAdapter.Name))。" }
-    if (-not $privConn) { throw "未在网络连接共享列表中找到移动热点网卡 ($($hotspotAdapter.Name))。" }
 
-    $mgr.INetSharingConfigurationForINetConnection.Invoke($pubConn).EnableSharing(0)
-    $mgr.INetSharingConfigurationForINetConnection.Invoke($privConn).EnableSharing(1)
+    if (-not $icsBound) {
+        Clear-AllIcsState
+        Start-Sleep -Milliseconds 800
+        try {
+            Add-Trace "ICS attempt 3: Public(0) -> Private(1)"
+            Bind-IcsPair $wgAdapter.InterfaceGuid $wgAdapter.Name $hotspotAdapter.InterfaceGuid $hotspotAdapter.Name $false
+            $icsBound = $true
+        } catch {
+            $icsErrors.Add("策略3(Public->Private): $($_.Exception.Message)") | Out-Null
+            Add-Trace "ICS attempt 3 failed: $($_.Exception.Message)"
+        }
+    }
+
+    if (-not $icsBound) {
+        $joined = $icsErrors -join ' | '
+        throw "Windows 网络共享（ICS）绑定失败：$joined。若本机开启了 Clash/Mihomo TUN 或首次使用 ICS，请尝试暂时关闭代理 TUN 模式，或在 ncpa.cpl 中手动对任意网卡勾选一次「共享」再取消后重试。"
+    }
+    Add-Trace "ICS bound successfully"
 
     # 4. Probe real WireGuard handshake (up to 4s) to detect cloud security group blocks early
     $wgCli = Join-Path (Split-Path -Parent $WgExe) 'wg.exe'
@@ -480,6 +601,7 @@ try {
     }
 } catch {
     $msg = $_.Exception.Message
+    Add-Trace "FAILED: $msg"
     Rollback-All
     Write-Result @{ ok = $false; error = $msg }
 }
@@ -558,6 +680,7 @@ try {
         let script_path = dir.join("start_hotspot.ps1");
         let input_path = dir.join("start_input.json");
         let result_path = dir.join("start_result.json");
+        let log_path = dir.join("last_start.log");
         write_ps1_utf8_bom(&script_path, START_PS1)
             .map_err(|e| format!("写入热点启动脚本失败：{e}"))?;
         let payload = json!({
@@ -567,6 +690,7 @@ try {
             "ssid": cfg.ssid.trim(),
             "passphrase": cfg.passphrase,
             "resultPath": result_path.to_string_lossy(),
+            "logPath": log_path.to_string_lossy(),
         });
         fs::write(&input_path, payload.to_string())
             .map_err(|e| format!("写入热点启动参数失败：{e}"))?;
