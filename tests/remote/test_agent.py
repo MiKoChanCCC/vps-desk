@@ -253,6 +253,22 @@ class AgentUnitTests(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             agent.validate_wg_port(70000)
 
+    def test_is_ufw_active_forces_c_locale_for_non_english_vps(self):
+        captured = {}
+
+        def fake_run(cmd, check=True, timeout=60, env=None, stdin=None):
+            captured["cmd"] = cmd
+            captured["env"] = env
+            return agent.subprocess.CompletedProcess(cmd, 0, stdout="Status: active\n", stderr="")
+
+        with mock.patch.object(agent.shutil, "which", return_value="/usr/sbin/ufw"), mock.patch.object(
+            agent, "run", side_effect=fake_run
+        ):
+            self.assertTrue(agent.is_ufw_active())
+            self.assertEqual(captured["cmd"], ["ufw", "status"])
+            self.assertEqual(captured["env"].get("LC_ALL"), "C")
+            self.assertEqual(captured["env"].get("LANG"), "C")
+
 
 if __name__ == "__main__":
     unittest.main()

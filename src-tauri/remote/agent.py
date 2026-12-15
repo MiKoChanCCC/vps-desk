@@ -703,6 +703,7 @@ def setup_desktop(options):
         "xinput",
         "xclip",
         "xsel",
+        "fuse3",
         "xdg-user-dirs",
         *font_pkgs,
     ]
@@ -1067,6 +1068,14 @@ def install_magpie_claude_code():
         raise RuntimeError(f"Magpie 容器内安装 Claude Code CLI 失败：{output[-600:]}")
 
 
+def is_ufw_active():
+    if shutil.which("ufw") is None:
+        return False
+    c_env = {**os.environ, "LC_ALL": "C", "LANG": "C"}
+    proc = run(["ufw", "status"], check=False, timeout=8, env=c_env)
+    return "Status: active" in (proc.stdout or "")
+
+
 def setup_magpie(options):
     username = optional_work_username()
     saved = read_magpie_config() or {}
@@ -1167,15 +1176,14 @@ def setup_magpie(options):
             f"Magpie 网关自检失败（HTTP {last_status}）：{last_detail or '无法通过 127.0.0.1:3425 访问网关'}"
         )
 
-    if mode == "direct_ip" and shutil.which("ufw") is not None:
-        ufw_status = run(["ufw", "status"], check=False, timeout=8).stdout
-        if "Status: active" in ufw_status:
-            log(f"检测到 VPS 已启用 UFW，正在追加放行 TCP {MAGPIE_GATEWAY_PORT}…")
-            run(
-                ["ufw", "allow", f"{MAGPIE_GATEWAY_PORT}/tcp", "comment", "VPS Desk Magpie"],
-                check=False,
-                timeout=15,
-            )
+    if mode == "direct_ip" and is_ufw_active():
+        log(f"检测到 VPS 已启用 UFW，正在追加放行 TCP {MAGPIE_GATEWAY_PORT}…")
+        run(
+            ["ufw", "allow", f"{MAGPIE_GATEWAY_PORT}/tcp", "comment", "VPS Desk Magpie"],
+            check=False,
+            timeout=15,
+            env={**os.environ, "LC_ALL": "C", "LANG": "C"},
+        )
 
     record = {
         "webKey": web_key,
@@ -1383,15 +1391,14 @@ def setup_wireguard(options):
         ).stdout
         raise RuntimeError(f"WireGuard 接口 {WG_INTERFACE} 启动失败：{status_out[-600:]}")
 
-    if shutil.which("ufw") is not None:
-        ufw_status = run(["ufw", "status"], check=False, timeout=8).stdout
-        if "Status: active" in ufw_status:
-            log(f"检测到 VPS 已启用 UFW，正在追加放行 UDP {listen_port}…")
-            run(
-                ["ufw", "allow", f"{listen_port}/udp", "comment", "VPS Desk WireGuard"],
-                check=False,
-                timeout=15,
-            )
+    if is_ufw_active():
+        log(f"检测到 VPS 已启用 UFW，正在追加放行 UDP {listen_port}…")
+        run(
+            ["ufw", "allow", f"{listen_port}/udp", "comment", "VPS Desk WireGuard"],
+            check=False,
+            timeout=15,
+            env={**os.environ, "LC_ALL": "C", "LANG": "C"},
+        )
 
     record = {
         "listenPort": listen_port,
