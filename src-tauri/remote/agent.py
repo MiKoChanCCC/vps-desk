@@ -1455,7 +1455,12 @@ def read_assigned_ips():
         for iface in json.loads(proc.stdout):
             for addr in iface.get("addr_info", []):
                 if addr.get("scope") == "global" and addr.get("local"):
-                    ips.append(addr["local"])
+                    cand = addr["local"]
+                    try:
+                        if ipaddress.IPv4Address(cand).is_global:
+                            ips.append(cand)
+                    except ValueError:
+                        continue
     except ValueError:
         pass
     return ips

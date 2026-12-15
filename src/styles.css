@@ -559,7 +559,9 @@ button:disabled {
 
 .flow-timeline {
   flex: 1;
+  min-width: 0;
   overflow-y: auto;
+  overflow-x: hidden;
   display: flex;
   flex-direction: column;
   padding-right: 4px;
@@ -567,9 +569,10 @@ button:disabled {
 
 .flow-node {
   display: grid;
-  grid-template-columns: 34px 1fr;
+  grid-template-columns: 34px minmax(0, 1fr);
   gap: 12px;
   align-items: stretch;
+  min-width: 0;
 }
 
 .flow-rail {
@@ -653,6 +656,9 @@ button:disabled {
 
 .step-card {
   margin-bottom: 10px;
+  min-width: 0;
+  max-width: 100%;
+  overflow: hidden;
   background: var(--surface);
   border: 1px solid var(--border);
   border-radius: var(--radius);
@@ -719,6 +725,9 @@ button:disabled {
 }
 
 .step-log-box {
+  min-width: 0;
+  max-width: 100%;
+  overflow: hidden;
   background: #0f172a;
   color: #e2e8f0;
   border-radius: 8px;
@@ -760,6 +769,8 @@ button:disabled {
 }
 
 .log-preview {
+  min-width: 0;
+  max-width: 100%;
   font-family: "Cascadia Code", Consolas, monospace;
   white-space: nowrap;
   overflow: hidden;
@@ -777,6 +788,7 @@ button:disabled {
   margin: 6px 0 0;
   max-height: 160px;
   overflow-y: auto;
+  overflow-x: hidden;
   white-space: pre-wrap;
   word-break: break-all;
   font-size: 11.5px;
