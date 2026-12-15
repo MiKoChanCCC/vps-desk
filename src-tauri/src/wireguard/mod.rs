@@ -366,7 +366,14 @@ function Add-EndpointBypassRoute($epIp) {
     }
     if ($phys) {
         Add-Trace "Adding endpoint bypass route $epIp/32 -> $($phys.NextHop) via $($phys.InterfaceAlias) (ifIndex=$($phys.InterfaceIndex))"
-        New-NetRoute -DestinationPrefix "$epIp/32" -InterfaceIndex $phys.InterfaceIndex -NextHop $phys.NextHop -RouteMetric 1 -PolicyStore ActiveStore -ErrorAction SilentlyContinue | Out-Null
+        try {
+            New-NetRoute -DestinationPrefix "$epIp/32" -InterfaceIndex $phys.InterfaceIndex -NextHop $phys.NextHop -RouteMetric 1 -PolicyStore ActiveStore -ErrorAction Stop | Out-Null
+            Add-Trace "Endpoint bypass route added via New-NetRoute"
+        } catch {
+            Add-Trace "New-NetRoute failed ($($_.Exception.Message)), falling back to route.exe"
+            $rRes = Invoke-Native 'route.exe' @('ADD', $epIp, 'MASK', '255.255.255.255', $phys.NextHop, 'METRIC', '1', 'IF', "$($phys.InterfaceIndex)")
+            Add-Trace "route.exe ADD exit=$($rRes.code) out=$($rRes.output)"
+        }
     } else {
         Add-Trace "Warning: no physical default route found for endpoint bypass ($epIp)"
     }
@@ -577,6 +584,28 @@ try {
     }
     Add-Trace "WireGuard adapter ready: $($wgAdapter.Name) $($wgAdapter.InterfaceGuid)"
 
+    # Verify real WireGuard UDP handshake BEFORE spinning up hotspot; if no handshake within 6s,
+    # roll back immediately so the host PC is never left without internet access.
+    $wgCli = Join-Path (Split-Path -Parent $WgExe) 'wg.exe'
+    $handshakeOk = $false
+    if (Test-Path -LiteralPath $wgCli) {
+        Add-Trace "Probing WireGuard UDP handshake (up to 6s)"
+        for ($i = 0; $i -lt 12; $i++) {
+            $hsRes = Invoke-Native $wgCli @('show', $TunnelName, 'latest-handshakes')
+            if ($hsRes.code -eq 0 -and $hsRes.output -match '\s([1-9][0-9]*)\s*$') {
+                $handshakeOk = $true
+                Add-Trace "WireGuard handshake succeeded: $($hsRes.output)"
+                break
+            }
+            Start-Sleep -Milliseconds 500
+        }
+        if (-not $handshakeOk) {
+            $txRes = Invoke-Native $wgCli @('show', $TunnelName, 'transfer')
+            Add-Trace "WireGuard handshake timed out. transfer=$($txRes.output)"
+            throw "未收到 VPS 的 WireGuard UDP 握手响应，已自动回滚以恢复本机网络。请检查：1）VPS 云厂商外部防火墙/安全组是否已放行对应 UDP 端口；2）国内宽带跨境可能阻断原生 WireGuard UDP 51820，可在「热点设置」尝试更换高位端口（如 45000）并重新应用，或先关闭本机代理软件的 TUN 模式后重试。"
+        }
+    }
+
     # Wait briefly for WireGuard ConnectionProfile to appear in WinRT NetworkInformation
     $wgProfile = $null
     for ($i = 0; $i -lt 16; $i++) {
@@ -692,27 +721,9 @@ try {
         Add-Trace "Path B ICS bound successfully"
     }
 
-    # Probe real WireGuard handshake (up to 4s) to detect cloud security group blocks early
-    $wgCli = Join-Path (Split-Path -Parent $WgExe) 'wg.exe'
-    $handshakeOk = $false
-    if (Test-Path -LiteralPath $wgCli) {
-        for ($i = 0; $i -lt 8; $i++) {
-            $hsRes = Invoke-Native $wgCli @('show', $TunnelName, 'latest-handshakes')
-            if ($hsRes.code -eq 0 -and $hsRes.output -match '\s([1-9][0-9]*)\s*$') {
-                $handshakeOk = $true
-                break
-            }
-            Start-Sleep -Milliseconds 500
-        }
-    }
-
     $finalCfg = $tm.GetCurrentAccessPointConfiguration()
     $modeDesc = if ($usedNativeWgHotspot) { "Windows 移动热点直连 WireGuard 网卡" } else { "Windows ICS 网络共享" }
-    $statusNote = if ($handshakeOk) {
-        "WireGuard 握手成功，已通过 $modeDesc 将热点流量绑定至 VPS 出口。"
-    } else {
-        "热点与本地隧道已开启（$modeDesc），但 4 秒内未收到 VPS UDP 握手响应——若手机无法联网，请确认云厂商外部安全组已放行对应 UDP 端口，或暂时关闭本机代理软件的 TUN 模式。"
-    }
+    $statusNote = "WireGuard 握手成功，已通过 $modeDesc 将热点流量绑定至 VPS 出口。"
     Add-Trace "SUCCESS: mode=$modeDesc handshakeOk=$handshakeOk ssid=$($finalCfg.Ssid)"
     Write-Result @{
         ok = $true
@@ -1020,6 +1031,11 @@ mod platform {
                  if [ -n \"$GW\" ]; then route -n delete -host '{endpoint_ip}' >/dev/null 2>&1 || true; route -n add -host '{endpoint_ip}' \"$GW\" >/dev/null 2>&1 || true; fi; "
             )
         };
+        let route_del_fail = if endpoint_ip.is_empty() {
+            String::new()
+        } else {
+            format!("route -n delete -host '{endpoint_ip}' >/dev/null 2>&1 || true; ")
+        };
         let cmd = format!(
             "export PATH=/opt/homebrew/bin:/usr/local/bin:/usr/sbin:/sbin:/usr/bin:/bin; \
              chmod 600 '{conf}'; \
@@ -1027,6 +1043,18 @@ mod platform {
              {route_add}\
              '{wg}' up '{conf}'; \
              UTUN=$(ifconfig | awk '/^utun[0-9]+:/{{i=$1; sub(\":\",\"\",i)}} /inet 10\\.66\\.66\\.2 /{{print i; exit}}'); \
+             HS_OK=0; \
+             if [ -n \"$UTUN\" ] && command -v wg >/dev/null 2>&1; then \
+               for _i in 1 2 3 4 5 6 7 8 9 10 11 12; do \
+                 if wg show \"$UTUN\" latest-handshakes 2>/dev/null | grep -Eq '[[:space:]][1-9][0-9]*$'; then HS_OK=1; break; fi; \
+                 sleep 0.5; \
+               done; \
+               if [ \"$HS_OK\" -ne 1 ]; then \
+                 '{wg}' down '{conf}' >/dev/null 2>&1 || true; \
+                 {route_del_fail}\
+                 echo 'HANDSHAKE_TIMEOUT' >&2; exit 2; \
+               fi; \
+             fi; \
              sysctl -w net.inet.ip.forwarding=1 >/dev/null; \
              if [ -n \"$UTUN\" ]; then \
                BRIDGE_NET='192.168.2.0/24'; \
@@ -1039,8 +1067,15 @@ mod platform {
             conf = staged_conf.to_string_lossy(),
             pf = staged_pf.to_string_lossy(),
             route_add = route_add,
+            route_del_fail = route_del_fail,
         );
-        run_osascript_admin(&cmd)?;
+        run_osascript_admin(&cmd).map_err(|err| {
+            if err.contains("HANDSHAKE_TIMEOUT") {
+                "未收到 VPS 的 WireGuard UDP 握手响应，已自动回滚以恢复本机网络。请确认云厂商安全组已放行对应 UDP 端口，或更换高位 UDP 端口（如 45000）后重试。".to_string()
+            } else {
+                err
+            }
+        })?;
 
         let hotspot_on = is_hotspot_running();
         let note: String = if hotspot_on {
