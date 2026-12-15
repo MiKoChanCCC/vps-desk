@@ -60,7 +60,7 @@ export function WorkspaceSidebar({
             onClick={() => void api.openExternalUrl(VPS_LINK_URL)}
             title={VPS_LINK_URL}
           >
-            VPS推荐
+            自用VPS推荐
           </button>
           <button
             type="button"
