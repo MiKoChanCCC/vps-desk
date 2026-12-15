@@ -4,6 +4,8 @@
 
 ---
 
+**教程/流程:**https://linux.do/t/topic/3359169
+
 ## 自用VPS
 
 - [自用vps](https://www.rainyun.com/MTMxNTY4Mw==_)，如果你有其他的也可以继续用，但可能需要在此一键配置基础上调整为你使用的版本
