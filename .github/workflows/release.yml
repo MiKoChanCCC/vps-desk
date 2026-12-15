@@ -68,6 +68,12 @@ jobs:
             src-tauri/target/${{ matrix.target }}/release/bundle/msi/*.msi
             src-tauri/target/${{ matrix.target }}/release/bundle/dmg/*.dmg
           )
+          PORTABLE="src-tauri/target/${{ matrix.target }}/release/vps-desk.exe"
+          if [ -f "$PORTABLE" ]; then
+            OUT="VPS-Desk_${GITHUB_REF_NAME#v}_x64-portable.exe"
+            cp "$PORTABLE" "$OUT"
+            FILES+=("$OUT")
+          fi
           if [ ${#FILES[@]} -gt 0 ]; then
             gh release upload "${GITHUB_REF_NAME}" "${FILES[@]}" --clobber
           fi
