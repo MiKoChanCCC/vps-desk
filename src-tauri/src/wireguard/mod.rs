@@ -198,25 +198,68 @@ try {
         String::from_utf8_lossy(&out.stdout).trim() == "ON"
     }
 
-    fn run_elevated_powershell(script_path: &Path, input_path: &Path, result_path: &Path) -> Result<HelperResult, String> {
+    pub(super) fn write_ps1_utf8_bom(path: &Path, content: &str) -> Result<(), String> {
+        // Windows PowerShell 5.1 parses UTF-8 .ps1 files without BOM using the system ANSI code page (e.g. GBK),
+        // which breaks Chinese string literals before line 1 executes. Always write UTF-8 with BOM.
+        let mut bytes = Vec::with_capacity(3 + content.len());
+        bytes.extend_from_slice(&[0xEF, 0xBB, 0xBF]);
+        bytes.extend_from_slice(content.as_bytes());
+        fs::write(path, bytes).map_err(|e| format!("写入 PowerShell 脚本失败：{e}"))
+    }
+
+    fn run_elevated_powershell(
+        script_path: &Path,
+        input_path: &Path,
+        result_path: &Path,
+    ) -> Result<HelperResult, String> {
         let _ = fs::remove_file(result_path);
+        let script_esc = script_path.to_string_lossy().replace('\'', "''");
+        let input_esc = input_path.to_string_lossy().replace('\'', "''");
         let ps_launcher = format!(
-            "$p = Start-Process -FilePath 'powershell.exe' -Verb RunAs -Wait -PassThru -WindowStyle Hidden -ArgumentList @('-NoProfile','-ExecutionPolicy','Bypass','-File','{}','{}'); exit $p.ExitCode",
-            script_path.to_string_lossy().replace('\'', "''"),
-            input_path.to_string_lossy().replace('\'', "''"),
+            concat!(
+                "$isAdmin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator); ",
+                "try {{ ",
+                "  if ($isAdmin) {{ ",
+                "    & powershell.exe -NoProfile -ExecutionPolicy Bypass -File '{script}' '{input}'; ",
+                "    exit $LASTEXITCODE ",
+                "  }} else {{ ",
+                "    $argList = @('-NoProfile','-ExecutionPolicy','Bypass','-File','\"{script}\"','\"{input}\"'); ",
+                "    $p = Start-Process -FilePath 'powershell.exe' -Verb RunAs -Wait -PassThru -WindowStyle Hidden -ArgumentList $argList; ",
+                "    exit $p.ExitCode ",
+                "  }} ",
+                "}} catch {{ ",
+                "  $ex = $_.Exception; ",
+                "  if (($ex -is [System.ComponentModel.Win32Exception] -and $ex.NativeErrorCode -eq 1223) -or ($ex.InnerException -is [System.ComponentModel.Win32Exception] -and $ex.InnerException.NativeErrorCode -eq 1223)) {{ ",
+                "    [Console]::Error.WriteLine('UAC_CANCELED'); exit 1223 ",
+                "  }} ",
+                "  [Console]::Error.WriteLine($ex.Message); exit 1 ",
+                "}}"
+            ),
+            script = script_esc,
+            input = input_esc,
         );
-        let status = Command::new("powershell.exe")
+        let output = Command::new("powershell.exe")
             .args(["-NoProfile", "-NonInteractive", "-Command", &ps_launcher])
             .creation_flags(CREATE_NO_WINDOW)
-            .status()
+            .output()
             .map_err(|e| format!("启动管理员提权脚本失败：{e}"))?;
 
         let _ = fs::remove_file(input_path);
         let _ = fs::remove_file(script_path);
 
         if !result_path.is_file() {
-            if !status.success() {
-                return Err("已取消管理员权限授权（UAC）或提权脚本未能执行。".into());
+            let code = output.status.code().unwrap_or(-1);
+            let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+            let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
+            if code == 1223 || stderr.contains("UAC_CANCELED") {
+                return Err("已取消管理员权限授权（UAC），请在弹窗中点击「是」以启动热点。".into());
+            }
+            let detail = if !stderr.is_empty() { stderr } else { stdout };
+            if !detail.is_empty() {
+                return Err(format!("提权脚本执行失败（退出码 {code}）：{detail}"));
+            }
+            if !output.status.success() {
+                return Err(format!("提权脚本异常退出（退出码 {code}），未能写入执行结果。"));
             }
             return Err("热点控制脚本未返回执行结果，请检查系统权限或重试。".into());
         }
@@ -228,7 +271,7 @@ try {
             .map_err(|e| format!("解析热点执行结果失败：{e}"))
     }
 
-    const START_PS1: &str = r#"
+    pub(super) const START_PS1: &str = r#"
 param([string]$InputPath)
 $ErrorActionPreference = 'Stop'
 $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
@@ -398,7 +441,7 @@ try {
 }
 "#;
 
-    const STOP_PS1: &str = r#"
+    pub(super) const STOP_PS1: &str = r#"
 param([string]$InputPath)
 $ErrorActionPreference = 'Continue'
 $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
@@ -469,7 +512,7 @@ try {
         let script_path = dir.join("start_hotspot.ps1");
         let input_path = dir.join("start_input.json");
         let result_path = dir.join("start_result.json");
-        fs::write(&script_path, START_PS1)
+        write_ps1_utf8_bom(&script_path, START_PS1)
             .map_err(|e| format!("写入热点启动脚本失败：{e}"))?;
         let payload = json!({
             "wireguardExe": wg_exe.to_string_lossy(),
@@ -531,7 +574,7 @@ try {
         let script_path = dir.join("stop_hotspot.ps1");
         let input_path = dir.join("stop_input.json");
         let result_path = dir.join("stop_result.json");
-        fs::write(&script_path, STOP_PS1)
+        write_ps1_utf8_bom(&script_path, STOP_PS1)
             .map_err(|e| format!("写入热点关闭脚本失败：{e}"))?;
         let payload = json!({
             "wireguardExe": wg_exe.as_ref().map(|p| p.to_string_lossy().to_string()).unwrap_or_default(),
@@ -837,5 +880,30 @@ mod tests {
             passphrase: pass,
         };
         assert!(cfg.validate_hotspot().is_ok());
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn windows_hotspot_ps1_scripts_have_utf8_bom_and_parse_cleanly() {
+        let tmp = tempfile::tempdir().unwrap();
+        for (name, script) in [("start.ps1", platform::START_PS1), ("stop.ps1", platform::STOP_PS1)] {
+            let path = tmp.path().join(name);
+            platform::write_ps1_utf8_bom(&path, script).unwrap();
+            let raw = fs::read(&path).unwrap();
+            assert_eq!(&raw[..3], &[0xEF, 0xBB, 0xBF], "{name} must start with UTF-8 BOM");
+            let cmd = format!(
+                "$e=$null;$t=$null;$null=[System.Management.Automation.Language.Parser]::ParseFile('{}',[ref]$t,[ref]$e); if ($e.Count -gt 0) {{ $e | ForEach-Object {{ [Console]::Error.WriteLine($_.Message) }}; exit 1 }}",
+                path.to_string_lossy().replace('\'', "''")
+            );
+            let out = std::process::Command::new("powershell.exe")
+                .args(["-NoProfile", "-NonInteractive", "-Command", &cmd])
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "{name} failed PowerShell 5.1 parse: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
     }
 }
