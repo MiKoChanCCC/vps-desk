@@ -292,6 +292,7 @@ try {
     pub(super) const START_PS1: &str = r#"
 param([string]$InputPath)
 $ErrorActionPreference = 'Stop'
+[Console]::OutputEncoding = [System.Text.Encoding]::UTF8
 $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
 $inputObj = [System.IO.File]::ReadAllText($InputPath, [System.Text.Encoding]::UTF8) | ConvertFrom-Json
 Remove-Item -LiteralPath $InputPath -Force -ErrorAction SilentlyContinue
@@ -301,10 +302,31 @@ $ConfPath = $inputObj.confPath
 $TunnelName = $inputObj.tunnelName
 $Ssid = $inputObj.ssid
 $Passphrase = $inputObj.passphrase
+$WgServiceName = "WireGuardTunnel`$$TunnelName"
 
 function Write-Result($obj) {
     $json = $obj | ConvertTo-Json -Compress
     [System.IO.File]::WriteAllText($ResultPath, $json, $utf8NoBom)
+}
+
+function Invoke-Native($ExePath, [string[]]$ArgList) {
+    $prev = $ErrorActionPreference
+    $ErrorActionPreference = 'Continue'
+    try {
+        $global:LASTEXITCODE = 0
+        $out = (& $ExePath @ArgList 2>&1 | Out-String).Trim()
+        return @{ code = $LASTEXITCODE; output = $out }
+    } finally {
+        $ErrorActionPreference = $prev
+    }
+}
+
+function Uninstall-WgTunnelIfPresent {
+    $svc = Get-Service -Name $WgServiceName -ErrorAction SilentlyContinue
+    if ($svc) {
+        $null = Invoke-Native $WgExe @('/uninstalltunnelservice', $TunnelName)
+        Start-Sleep -Milliseconds 600
+    }
 }
 
 Add-Type -AssemblyName System.Runtime.WindowsRuntime
@@ -343,7 +365,7 @@ function Rollback-All {
         }
     } catch {}
     try {
-        & $WgExe /uninstalltunnelservice $TunnelName 2>$null | Out-Null
+        Uninstall-WgTunnelIfPresent
     } catch {}
     try {
         $tm = if ($script:TetheringMgr) { $script:TetheringMgr } else { Get-TetheringManager }
@@ -356,8 +378,7 @@ function Rollback-All {
 try {
     # 1. Start Windows Mobile Hotspot FIRST while the physical internet profile is untouched
     #    (Starting WireGuard first with 0.0.0.0/1 can cause GetInternetConnectionProfile() to return null or the WG adapter.)
-    & $WgExe /uninstalltunnelservice $TunnelName 2>$null | Out-Null
-    Start-Sleep -Milliseconds 500
+    Uninstall-WgTunnelIfPresent
 
     $tm = Get-TetheringManager
     $script:TetheringMgr = $tm
@@ -389,9 +410,10 @@ try {
     Disable-NetAdapterBinding -Name $hotspotAdapter.Name -ComponentID ms_tcpip6 -ErrorAction SilentlyContinue | Out-Null
 
     # 2. Start WireGuard tunnel service cleanly
-    & $WgExe /installtunnelservice $ConfPath
-    if ($LASTEXITCODE -ne 0) {
-        throw "WireGuard 隧道服务安装失败（退出码 $LASTEXITCODE）。"
+    $installRes = Invoke-Native $WgExe @('/installtunnelservice', $ConfPath)
+    if ($installRes.code -ne 0) {
+        $detail = if ($installRes.output) { "：$($installRes.output)" } else { "" }
+        throw "WireGuard 隧道服务安装失败（退出码 $($installRes.code)）$detail"
     }
 
     $wgAdapter = $null
@@ -436,8 +458,8 @@ try {
     $handshakeOk = $false
     if (Test-Path -LiteralPath $wgCli) {
         for ($i = 0; $i -lt 8; $i++) {
-            $hs = (& $wgCli show $TunnelName latest-handshakes 2>$null | Out-String).Trim()
-            if ($hs -match '\s([1-9][0-9]*)\s*$') {
+            $hsRes = Invoke-Native $wgCli @('show', $TunnelName, 'latest-handshakes')
+            if ($hsRes.code -eq 0 -and $hsRes.output -match '\s([1-9][0-9]*)\s*$') {
                 $handshakeOk = $true
                 break
             }
@@ -498,6 +520,12 @@ try {
         }
     } catch {}
 
+    $svcName = "WireGuardTunnel`$$TunnelName"
+    if ($WgExe -and (Test-Path -LiteralPath $WgExe) -and (Get-Service -Name $svcName -ErrorAction SilentlyContinue)) {
+        & $WgExe /uninstalltunnelservice $TunnelName 2>&1 | Out-Null
+        Start-Sleep -Milliseconds 500
+    }
+
     try {
         $profile = [Windows.Networking.Connectivity.NetworkInformation,Windows.Networking.Connectivity,ContentType=WindowsRuntime]::GetInternetConnectionProfile()
         if ($profile) {
@@ -507,10 +535,6 @@ try {
             }
         }
     } catch {}
-
-    if ($WgExe -and (Test-Path -LiteralPath $WgExe)) {
-        & $WgExe /uninstalltunnelservice $TunnelName 2>$null | Out-Null
-    }
     Write-Result @{ ok = $true; note = "已关闭移动热点与 WireGuard 隧道。" }
 } catch {
     Write-Result @{ ok = $false; error = $_.Exception.Message }
