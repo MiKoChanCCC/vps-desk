@@ -181,6 +181,11 @@ mod platform {
         let script = r#"
 try {
   $p = [Windows.Networking.Connectivity.NetworkInformation,Windows.Networking.Connectivity,ContentType=WindowsRuntime]::GetInternetConnectionProfile()
+  if (-not $p) {
+    $p = [Windows.Networking.Connectivity.NetworkInformation,Windows.Networking.Connectivity,ContentType=WindowsRuntime]::GetConnectionProfiles() |
+      Where-Object { $_.GetNetworkConnectivityLevel().ToString() -ne 'None' } |
+      Select-Object -First 1
+  }
   if (-not $p) { Write-Output 'OFF'; exit 0 }
   $m = [Windows.Networking.NetworkOperators.NetworkOperatorTetheringManager,Windows.Networking.NetworkOperators,ContentType=WindowsRuntime]::CreateFromConnectionProfile($p)
   if ($m.TetheringOperationalState -eq 'On') { Write-Output 'ON' } else { Write-Output 'OFF' }
@@ -188,7 +193,7 @@ try {
   Write-Output 'OFF'
 }
 "#;
-        let Ok(out) = Command::new("powershell.exe")
+        let Ok(out) = Command::new(powershell_exe_path())
             .args(["-NoProfile", "-NonInteractive", "-Command", script])
             .creation_flags(CREATE_NO_WINDOW)
             .output()
@@ -439,8 +444,27 @@ function Await-WinRTAction($WinRtAction) {
 
 function Get-TetheringManager {
     $profile = [Windows.Networking.Connectivity.NetworkInformation,Windows.Networking.Connectivity,ContentType=WindowsRuntime]::GetInternetConnectionProfile()
+    if (-not $profile) {
+        $profile = [Windows.Networking.Connectivity.NetworkInformation,Windows.Networking.Connectivity,ContentType=WindowsRuntime]::GetConnectionProfiles() |
+            Where-Object { $_.GetNetworkConnectivityLevel().ToString() -ne 'None' } |
+            Select-Object -First 1
+    }
     if (-not $profile) { throw "未检测到可用的本机互联网连接，无法开启移动热点。" }
     return [Windows.Networking.NetworkOperators.NetworkOperatorTetheringManager,Windows.Networking.NetworkOperators,ContentType=WindowsRuntime]::CreateFromConnectionProfile($profile)
+}
+
+function Find-ConnectionProfileByGuid($adapterGuid) {
+    $norm = ([string]$adapterGuid).Trim('{}').ToLowerInvariant()
+    $profiles = [Windows.Networking.Connectivity.NetworkInformation,Windows.Networking.Connectivity,ContentType=WindowsRuntime]::GetConnectionProfiles()
+    foreach ($p in $profiles) {
+        try {
+            $aid = ([string]$p.NetworkAdapter.NetworkAdapterId).Trim('{}').ToLowerInvariant()
+            if ($aid -eq $norm) {
+                return $p
+            }
+        } catch {}
+    }
+    return $null
 }
 
 $script:TetheringMgr = $null
@@ -465,43 +489,18 @@ function Rollback-All {
 
 try {
     Add-Trace "Start hotspot flow (tunnel=$TunnelName)"
-    # 1. Start Windows Mobile Hotspot FIRST while the physical internet profile is untouched
-    #    (Starting WireGuard first with 0.0.0.0/1 can cause GetInternetConnectionProfile() to return null or the WG adapter.)
+    # Stop any stale hotspot / WireGuard tunnel cleanly before starting fresh
+    try {
+        $oldTm = Get-TetheringManager
+        if ($oldTm -and $oldTm.TetheringOperationalState -eq 'On') {
+            Add-Trace "Stopping existing Mobile Hotspot"
+            $null = Await-WinRT ($oldTm.StopTetheringAsync()) ([Windows.Networking.NetworkOperators.NetworkOperatorTetheringOperationResult])
+            Start-Sleep -Milliseconds 700
+        }
+    } catch {}
     Uninstall-WgTunnelIfPresent
 
-    $tm = Get-TetheringManager
-    $script:TetheringMgr = $tm
-    if ($tm.TetheringOperationalState -eq 'On') {
-        Add-Trace "Stopping existing Mobile Hotspot before reconfiguring"
-        $null = Await-WinRT ($tm.StopTetheringAsync()) ([Windows.Networking.NetworkOperators.NetworkOperatorTetheringOperationResult])
-        Start-Sleep -Milliseconds 800
-    }
-    $apCfg = $tm.GetCurrentAccessPointConfiguration()
-    if ($Ssid) { $apCfg.Ssid = $Ssid }
-    if ($Passphrase) { $apCfg.Passphrase = $Passphrase }
-    Await-WinRTAction ($tm.ConfigureAccessPointAsync($apCfg))
-
-    Add-Trace "Starting Windows Mobile Hotspot"
-    $startRes = Await-WinRT ($tm.StartTetheringAsync()) ([Windows.Networking.NetworkOperators.NetworkOperatorTetheringOperationResult])
-    if ($startRes.Status.ToString() -ne 'Success') {
-        throw "Windows 移动热点启动失败（$($startRes.Status)）：$($startRes.AdditionalErrorMessage)。请确认本机 Wi-Fi 已打开且无线网卡支持移动热点。"
-    }
-
-    $hotspotAdapter = $null
-    for ($i = 0; $i -lt 24; $i++) {
-        $hotspotAdapter = Get-NetAdapter | Where-Object {
-            ($_.InterfaceDescription -like '*Wi-Fi Direct Virtual Adapter*' -or $_.InterfaceDescription -like '*Hosted Network*') -and $_.Status -eq 'Up'
-        } | Select-Object -First 1
-        if ($hotspotAdapter) { break }
-        Start-Sleep -Milliseconds 500
-    }
-    if (-not $hotspotAdapter) {
-        throw "移动热点已开启，但未找到激活的 Wi-Fi Direct 虚拟网卡。"
-    }
-    Add-Trace "Hotspot adapter ready: $($hotspotAdapter.Name) $($hotspotAdapter.InterfaceGuid)"
-    Disable-Ipv6IfEnabled $hotspotAdapter.Name
-
-    # 2. Start WireGuard tunnel service cleanly
+    # 1. Start WireGuard tunnel service FIRST so Windows registers its ConnectionProfile
     Add-Trace "Installing WireGuard tunnel service"
     $installRes = Invoke-Native $WgExe @('/installtunnelservice', $ConfPath)
     if ($installRes.code -ne 0) {
@@ -519,62 +518,123 @@ try {
         throw "WireGuard 虚拟网卡 ($TunnelName) 未能在 15 秒内就绪，请检查 VPS 安全组是否已放行对应 UDP 端口。"
     }
     Add-Trace "WireGuard adapter ready: $($wgAdapter.Name) $($wgAdapter.InterfaceGuid)"
-    Disable-Ipv6IfEnabled $wgAdapter.Name
 
-    # 3. Bind Windows ICS: WireGuard adapter (Public=0) -> Mobile Hotspot adapter (Private=1)
-    Add-Trace "Preparing SharedAccess service and clearing stale ICS state"
-    Set-Service -Name SharedAccess -StartupType Automatic -ErrorAction SilentlyContinue
-    Start-Service -Name SharedAccess -ErrorAction SilentlyContinue
-    Start-Sleep -Milliseconds 600
-    Clear-AllIcsState
-    Start-Sleep -Milliseconds 600
-
-    $icsBound = $false
-    $icsErrors = New-Object System.Collections.Generic.List[string]
-    try {
-        Add-Trace "ICS attempt 1: Private(1) -> Public(0)"
-        Bind-IcsPair $wgAdapter.InterfaceGuid $wgAdapter.Name $hotspotAdapter.InterfaceGuid $hotspotAdapter.Name $true
-        $icsBound = $true
-    } catch {
-        $icsErrors.Add("策略1(Private->Public): $($_.Exception.Message)") | Out-Null
-        Add-Trace "ICS attempt 1 failed: $($_.Exception.Message)"
+    # Wait briefly for WireGuard ConnectionProfile to appear in WinRT NetworkInformation
+    $wgProfile = $null
+    for ($i = 0; $i -lt 16; $i++) {
+        $candidate = Find-ConnectionProfileByGuid $wgAdapter.InterfaceGuid
+        if ($candidate) {
+            $wgProfile = $candidate
+            $lvl = $candidate.GetNetworkConnectivityLevel().ToString()
+            Add-Trace "Found WireGuard WinRT profile: $($candidate.ProfileName) (Level=$lvl)"
+            if ($lvl -eq 'InternetAccess') { break }
+        }
+        Start-Sleep -Milliseconds 500
     }
 
-    if (-not $icsBound) {
-        Add-Trace "Resetting SharedAccess service and retrying ICS"
-        Clear-AllIcsState
-        try { Restart-Service -Name SharedAccess -Force -ErrorAction SilentlyContinue } catch {}
-        Start-Sleep -Milliseconds 1200
+    $tm = $null
+    $usedNativeWgHotspot = $false
+    if ($wgProfile) {
         try {
-            Add-Trace "ICS attempt 2: Private(1) -> Public(0) after SharedAccess restart"
+            Add-Trace "Path A: Creating Mobile Hotspot directly from WireGuard WinRT profile ($($wgProfile.ProfileName))"
+            $tm = [Windows.Networking.NetworkOperators.NetworkOperatorTetheringManager,Windows.Networking.NetworkOperators,ContentType=WindowsRuntime]::CreateFromConnectionProfile($wgProfile)
+            $script:TetheringMgr = $tm
+            $apCfg = $tm.GetCurrentAccessPointConfiguration()
+            if ($Ssid) { $apCfg.Ssid = $Ssid }
+            if ($Passphrase) { $apCfg.Passphrase = $Passphrase }
+            Await-WinRTAction ($tm.ConfigureAccessPointAsync($apCfg))
+            $startRes = Await-WinRT ($tm.StartTetheringAsync()) ([Windows.Networking.NetworkOperators.NetworkOperatorTetheringOperationResult])
+            Add-Trace "Path A StartTetheringAsync result: $($startRes.Status) $($startRes.AdditionalErrorMessage)"
+            if ($startRes.Status.ToString() -eq 'Success') {
+                $usedNativeWgHotspot = $true
+            }
+        } catch {
+            Add-Trace "Path A failed: $($_.Exception.Message)"
+        }
+    } else {
+        Add-Trace "WireGuard WinRT profile not registered within timeout; falling back to Path B (ICS)"
+    }
+
+    $hotspotAdapter = $null
+    if ($usedNativeWgHotspot) {
+        for ($i = 0; $i -lt 24; $i++) {
+            $hotspotAdapter = Get-NetAdapter | Where-Object {
+                ($_.InterfaceDescription -like '*Wi-Fi Direct Virtual Adapter*' -or $_.InterfaceDescription -like '*Hosted Network*') -and $_.Status -eq 'Up'
+            } | Select-Object -First 1
+            if ($hotspotAdapter) { break }
+            Start-Sleep -Milliseconds 500
+        }
+        if ($hotspotAdapter) {
+            Add-Trace "Path A hotspot adapter ready: $($hotspotAdapter.Name) $($hotspotAdapter.InterfaceGuid)"
+            Disable-Ipv6IfEnabled $hotspotAdapter.Name
+        }
+    } else {
+        # Path B fallback: start Mobile Hotspot from physical internet profile, then bind ICS
+        Add-Trace "Path B: Starting Mobile Hotspot from default internet profile"
+        $tm = Get-TetheringManager
+        $script:TetheringMgr = $tm
+        if ($tm.TetheringOperationalState -eq 'On') {
+            $null = Await-WinRT ($tm.StopTetheringAsync()) ([Windows.Networking.NetworkOperators.NetworkOperatorTetheringOperationResult])
+            Start-Sleep -Milliseconds 800
+        }
+        $apCfg = $tm.GetCurrentAccessPointConfiguration()
+        if ($Ssid) { $apCfg.Ssid = $Ssid }
+        if ($Passphrase) { $apCfg.Passphrase = $Passphrase }
+        Await-WinRTAction ($tm.ConfigureAccessPointAsync($apCfg))
+
+        $startRes = Await-WinRT ($tm.StartTetheringAsync()) ([Windows.Networking.NetworkOperators.NetworkOperatorTetheringOperationResult])
+        if ($startRes.Status.ToString() -ne 'Success') {
+            throw "Windows 移动热点启动失败（$($startRes.Status)）：$($startRes.AdditionalErrorMessage)。请确认本机 Wi-Fi 已打开且无线网卡支持移动热点。"
+        }
+
+        for ($i = 0; $i -lt 24; $i++) {
+            $hotspotAdapter = Get-NetAdapter | Where-Object {
+                ($_.InterfaceDescription -like '*Wi-Fi Direct Virtual Adapter*' -or $_.InterfaceDescription -like '*Hosted Network*') -and $_.Status -eq 'Up'
+            } | Select-Object -First 1
+            if ($hotspotAdapter) { break }
+            Start-Sleep -Milliseconds 500
+        }
+        if (-not $hotspotAdapter) {
+            throw "移动热点已开启，但未找到激活的 Wi-Fi Direct 虚拟网卡。"
+        }
+        Add-Trace "Path B hotspot adapter ready: $($hotspotAdapter.Name) $($hotspotAdapter.InterfaceGuid)"
+        Disable-Ipv6IfEnabled $hotspotAdapter.Name
+
+        Add-Trace "Path B: Binding Windows ICS"
+        Set-Service -Name SharedAccess -StartupType Automatic -ErrorAction SilentlyContinue
+        Start-Service -Name SharedAccess -ErrorAction SilentlyContinue
+        Start-Sleep -Milliseconds 600
+        Clear-AllIcsState
+        Start-Sleep -Milliseconds 600
+
+        $icsBound = $false
+        $icsErrors = New-Object System.Collections.Generic.List[string]
+        try {
             Bind-IcsPair $wgAdapter.InterfaceGuid $wgAdapter.Name $hotspotAdapter.InterfaceGuid $hotspotAdapter.Name $true
             $icsBound = $true
         } catch {
-            $icsErrors.Add("策略2(重启ICS+Private->Public): $($_.Exception.Message)") | Out-Null
-            Add-Trace "ICS attempt 2 failed: $($_.Exception.Message)"
+            $icsErrors.Add("Private->Public: $($_.Exception.Message)") | Out-Null
+            Add-Trace "Path B attempt 1 failed: $($_.Exception.Message)"
         }
-    }
-
-    if (-not $icsBound) {
-        Clear-AllIcsState
-        Start-Sleep -Milliseconds 800
-        try {
-            Add-Trace "ICS attempt 3: Public(0) -> Private(1)"
-            Bind-IcsPair $wgAdapter.InterfaceGuid $wgAdapter.Name $hotspotAdapter.InterfaceGuid $hotspotAdapter.Name $false
-            $icsBound = $true
-        } catch {
-            $icsErrors.Add("策略3(Public->Private): $($_.Exception.Message)") | Out-Null
-            Add-Trace "ICS attempt 3 failed: $($_.Exception.Message)"
+        if (-not $icsBound) {
+            Clear-AllIcsState
+            Start-Sleep -Milliseconds 600
+            try {
+                Bind-IcsPair $wgAdapter.InterfaceGuid $wgAdapter.Name $hotspotAdapter.InterfaceGuid $hotspotAdapter.Name $false
+                $icsBound = $true
+            } catch {
+                $icsErrors.Add("Public->Private: $($_.Exception.Message)") | Out-Null
+                Add-Trace "Path B attempt 2 failed: $($_.Exception.Message)"
+            }
         }
+        if (-not $icsBound) {
+            $joined = $icsErrors -join ' | '
+            throw "Windows 网络共享（ICS）绑定失败：$joined。若本机开启了 Clash/Mihomo TUN，请先关闭代理 TUN 模式后重试。"
+        }
+        Add-Trace "Path B ICS bound successfully"
     }
 
-    if (-not $icsBound) {
-        $joined = $icsErrors -join ' | '
-        throw "Windows 网络共享（ICS）绑定失败：$joined。若本机开启了 Clash/Mihomo TUN 或首次使用 ICS，请尝试暂时关闭代理 TUN 模式，或在 ncpa.cpl 中手动对任意网卡勾选一次「共享」再取消后重试。"
-    }
-    Add-Trace "ICS bound successfully"
-
-    # 4. Probe real WireGuard handshake (up to 4s) to detect cloud security group blocks early
+    # Probe real WireGuard handshake (up to 4s) to detect cloud security group blocks early
     $wgCli = Join-Path (Split-Path -Parent $WgExe) 'wg.exe'
     $handshakeOk = $false
     if (Test-Path -LiteralPath $wgCli) {
@@ -589,11 +649,13 @@ try {
     }
 
     $finalCfg = $tm.GetCurrentAccessPointConfiguration()
+    $modeDesc = if ($usedNativeWgHotspot) { "Windows 移动热点直连 WireGuard 网卡" } else { "Windows ICS 网络共享" }
     $statusNote = if ($handshakeOk) {
-        "WireGuard 握手成功，已通过 Windows ICS 将热点流量绑定至 VPS 出口。"
+        "WireGuard 握手成功，已通过 $modeDesc 将热点流量绑定至 VPS 出口。"
     } else {
-        "热点与本地隧道已开启，但 4 秒内未收到 VPS UDP 握手响应——若手机无法联网，请确认云厂商外部安全组已放行对应 UDP 端口。"
+        "热点与本地隧道已开启（$modeDesc），但 4 秒内未收到 VPS UDP 握手响应——若手机无法联网，请确认云厂商外部安全组已放行对应 UDP 端口，或暂时关闭本机代理软件的 TUN 模式。"
     }
+    Add-Trace "SUCCESS: mode=$modeDesc handshakeOk=$handshakeOk ssid=$($finalCfg.Ssid)"
     Write-Result @{
         ok = $true
         ssid = $finalCfg.Ssid
@@ -650,6 +712,11 @@ try {
 
     try {
         $profile = [Windows.Networking.Connectivity.NetworkInformation,Windows.Networking.Connectivity,ContentType=WindowsRuntime]::GetInternetConnectionProfile()
+        if (-not $profile) {
+            $profile = [Windows.Networking.Connectivity.NetworkInformation,Windows.Networking.Connectivity,ContentType=WindowsRuntime]::GetConnectionProfiles() |
+                Where-Object { $_.GetNetworkConnectivityLevel().ToString() -ne 'None' } |
+                Select-Object -First 1
+        }
         if ($profile) {
             $tm = [Windows.Networking.NetworkOperators.NetworkOperatorTetheringManager,Windows.Networking.NetworkOperators,ContentType=WindowsRuntime]::CreateFromConnectionProfile($profile)
             if ($tm.TetheringOperationalState -eq 'On') {
