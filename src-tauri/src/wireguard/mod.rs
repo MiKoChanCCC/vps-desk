@@ -198,6 +198,20 @@ try {
         String::from_utf8_lossy(&out.stdout).trim() == "ON"
     }
 
+    fn powershell_exe_path() -> PathBuf {
+        if let Ok(root) = std::env::var("SystemRoot") {
+            let full = PathBuf::from(root)
+                .join("System32")
+                .join("WindowsPowerShell")
+                .join("v1.0")
+                .join("powershell.exe");
+            if full.is_file() {
+                return full;
+            }
+        }
+        PathBuf::from("powershell.exe")
+    }
+
     pub(super) fn write_ps1_utf8_bom(path: &Path, content: &str) -> Result<(), String> {
         // Windows PowerShell 5.1 parses UTF-8 .ps1 files without BOM using the system ANSI code page (e.g. GBK),
         // which breaks Chinese string literals before line 1 executes. Always write UTF-8 with BOM.
@@ -213,18 +227,21 @@ try {
         result_path: &Path,
     ) -> Result<HelperResult, String> {
         let _ = fs::remove_file(result_path);
+        let ps_exe = powershell_exe_path();
+        let ps_exe_esc = ps_exe.to_string_lossy().replace('\'', "''");
         let script_esc = script_path.to_string_lossy().replace('\'', "''");
         let input_esc = input_path.to_string_lossy().replace('\'', "''");
         let ps_launcher = format!(
             concat!(
+                "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; ",
                 "$isAdmin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator); ",
                 "try {{ ",
                 "  if ($isAdmin) {{ ",
-                "    & powershell.exe -NoProfile -ExecutionPolicy Bypass -File '{script}' '{input}'; ",
+                "    & '{ps}' -NoProfile -ExecutionPolicy Bypass -File '{script}' '{input}'; ",
                 "    exit $LASTEXITCODE ",
                 "  }} else {{ ",
                 "    $argList = @('-NoProfile','-ExecutionPolicy','Bypass','-File','\"{script}\"','\"{input}\"'); ",
-                "    $p = Start-Process -FilePath 'powershell.exe' -Verb RunAs -Wait -PassThru -WindowStyle Hidden -ArgumentList $argList; ",
+                "    $p = Start-Process -FilePath '{ps}' -Verb RunAs -Wait -PassThru -WindowStyle Hidden -ArgumentList $argList; ",
                 "    exit $p.ExitCode ",
                 "  }} ",
                 "}} catch {{ ",
@@ -235,10 +252,11 @@ try {
                 "  [Console]::Error.WriteLine($ex.Message); exit 1 ",
                 "}}"
             ),
+            ps = ps_exe_esc,
             script = script_esc,
             input = input_esc,
         );
-        let output = Command::new("powershell.exe")
+        let output = Command::new(&ps_exe)
             .args(["-NoProfile", "-NonInteractive", "-Command", &ps_launcher])
             .creation_flags(CREATE_NO_WINDOW)
             .output()
@@ -315,6 +333,7 @@ function Get-TetheringManager {
     return [Windows.Networking.NetworkOperators.NetworkOperatorTetheringManager,Windows.Networking.NetworkOperators,ContentType=WindowsRuntime]::CreateFromConnectionProfile($profile)
 }
 
+$script:TetheringMgr = $null
 function Rollback-All {
     try {
         $m = New-Object -ComObject HNetCfg.HNetShare
@@ -324,38 +343,24 @@ function Rollback-All {
         }
     } catch {}
     try {
-        $tm = Get-TetheringManager
-        if ($tm.TetheringOperationalState -eq 'On') {
-            $null = Await-WinRT ($tm.StopTetheringAsync()) ([Windows.Networking.NetworkOperators.NetworkOperatorTetheringOperationResult])
-        }
+        & $WgExe /uninstalltunnelservice $TunnelName 2>$null | Out-Null
     } catch {}
     try {
-        & $WgExe /uninstalltunnelservice $TunnelName 2>$null | Out-Null
+        $tm = if ($script:TetheringMgr) { $script:TetheringMgr } else { Get-TetheringManager }
+        if ($tm -and $tm.TetheringOperationalState -eq 'On') {
+            $null = Await-WinRT ($tm.StopTetheringAsync()) ([Windows.Networking.NetworkOperators.NetworkOperatorTetheringOperationResult])
+        }
     } catch {}
 }
 
 try {
-    # 1. Start WireGuard tunnel service cleanly
+    # 1. Start Windows Mobile Hotspot FIRST while the physical internet profile is untouched
+    #    (Starting WireGuard first with 0.0.0.0/1 can cause GetInternetConnectionProfile() to return null or the WG adapter.)
     & $WgExe /uninstalltunnelservice $TunnelName 2>$null | Out-Null
-    Start-Sleep -Milliseconds 700
-    & $WgExe /installtunnelservice $ConfPath
-    if ($LASTEXITCODE -ne 0) {
-        throw "WireGuard 隧道服务安装失败（退出码 $LASTEXITCODE）。"
-    }
+    Start-Sleep -Milliseconds 500
 
-    $wgAdapter = $null
-    for ($i = 0; $i -lt 30; $i++) {
-        $wgAdapter = Get-NetAdapter -Name $TunnelName -ErrorAction SilentlyContinue
-        if ($wgAdapter -and $wgAdapter.Status -eq 'Up') { break }
-        Start-Sleep -Milliseconds 500
-    }
-    if (-not $wgAdapter -or $wgAdapter.Status -ne 'Up') {
-        throw "WireGuard 虚拟网卡 ($TunnelName) 未能在 15 秒内就绪，请检查 VPS 安全组是否已放行对应 UDP 端口。"
-    }
-    Disable-NetAdapterBinding -Name $wgAdapter.Name -ComponentID ms_tcpip6 -ErrorAction SilentlyContinue | Out-Null
-
-    # 2. Configure and start Windows Mobile Hotspot
     $tm = Get-TetheringManager
+    $script:TetheringMgr = $tm
     if ($tm.TetheringOperationalState -eq 'On') {
         $null = Await-WinRT ($tm.StopTetheringAsync()) ([Windows.Networking.NetworkOperators.NetworkOperatorTetheringOperationResult])
         Start-Sleep -Milliseconds 800
@@ -382,6 +387,23 @@ try {
         throw "移动热点已开启，但未找到激活的 Wi-Fi Direct 虚拟网卡。"
     }
     Disable-NetAdapterBinding -Name $hotspotAdapter.Name -ComponentID ms_tcpip6 -ErrorAction SilentlyContinue | Out-Null
+
+    # 2. Start WireGuard tunnel service cleanly
+    & $WgExe /installtunnelservice $ConfPath
+    if ($LASTEXITCODE -ne 0) {
+        throw "WireGuard 隧道服务安装失败（退出码 $LASTEXITCODE）。"
+    }
+
+    $wgAdapter = $null
+    for ($i = 0; $i -lt 30; $i++) {
+        $wgAdapter = Get-NetAdapter -Name $TunnelName -ErrorAction SilentlyContinue
+        if ($wgAdapter -and $wgAdapter.Status -eq 'Up') { break }
+        Start-Sleep -Milliseconds 500
+    }
+    if (-not $wgAdapter -or $wgAdapter.Status -ne 'Up') {
+        throw "WireGuard 虚拟网卡 ($TunnelName) 未能在 15 秒内就绪，请检查 VPS 安全组是否已放行对应 UDP 端口。"
+    }
+    Disable-NetAdapterBinding -Name $wgAdapter.Name -ComponentID ms_tcpip6 -ErrorAction SilentlyContinue | Out-Null
 
     # 3. Bind Windows ICS: WireGuard adapter (Public) -> Mobile Hotspot adapter (Private)
     Set-Service -Name SharedAccess -StartupType Automatic -ErrorAction SilentlyContinue
@@ -667,6 +689,9 @@ mod platform {
             .map_err(|e| format!("调用 macOS 管理员授权失败：{e}"))?;
         if !out.status.success() {
             let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+            if err.contains("-128") || err.to_lowercase().contains("user canceled") {
+                return Err("已取消 macOS 管理员权限授权。".into());
+            }
             return Err(if err.is_empty() {
                 "管理员授权已取消或执行失败。".into()
             } else {
@@ -711,7 +736,9 @@ mod platform {
              UTUN=$(ifconfig | awk '/^utun[0-9]+:/{{i=$1; sub(\":\",\"\",i)}} /inet 10\\.66\\.66\\.2 /{{print i; exit}}'); \
              sysctl -w net.inet.ip.forwarding=1 >/dev/null; \
              if [ -n \"$UTUN\" ]; then \
-               printf 'nat on %s inet from bridge100:network to any -> (%s)\\npass all\\n' \"$UTUN\" \"$UTUN\" > '{pf}'; \
+               BRIDGE_NET='192.168.2.0/24'; \
+               if ifconfig bridge100 >/dev/null 2>&1; then BRIDGE_NET='bridge100:network'; fi; \
+               printf 'nat on %s inet from %s to any -> (%s)\\npass all\\n' \"$UTUN\" \"$BRIDGE_NET\" \"$UTUN\" > '{pf}'; \
                pfctl -f '{pf}' >/dev/null 2>&1 || true; \
                pfctl -e >/dev/null 2>&1 || true; \
              fi",
@@ -757,9 +784,11 @@ mod platform {
             let cmd = format!(
                 "export PATH=/opt/homebrew/bin:/usr/local/bin:/usr/sbin:/sbin:/usr/bin:/bin; \
                  '{wg}' down '{conf}' >/dev/null 2>&1 || true; \
-                 pfctl -f /etc/pf.conf >/dev/null 2>&1 || true",
+                 pfctl -f /etc/pf.conf >/dev/null 2>&1 || true; \
+                 rm -f '{pf}'",
                 wg = wg.to_string_lossy(),
                 conf = staged_conf.to_string_lossy(),
+                pf = staged_pf.to_string_lossy(),
             );
             let _ = run_osascript_admin(&cmd);
         }
