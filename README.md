@@ -6,7 +6,7 @@
 
 ## 自用 VPS 推荐
 
-- **雨云（RainYun）**：https://www.rainyun.com/MTMxNTY4Mw==_
+- **雨云（RainYun）**：[https://www.rainyun.com/MTMxNTY4Mw==_](https://www.rainyun.com/MTMxNTY4Mw==_)
 - **选购注意事项**：
   - 注意**一定要选家宽的韩国或美国云服务器**，个人自用韩国即可，没必要追求美国。
   - **家宽 IP 需在如图所示「IP 配置 → IP 类型」处手动选择，默认购买的是机房 IP！！！**
