@@ -70,6 +70,7 @@ export default function App() {
 
   const [activeStep, setActiveStep] = useState<StepId | null>(null);
   const [pendingSkipStep, setPendingSkipStep] = useState<StepId | null>(null);
+  const [pendingReapplyStep, setPendingReapplyStep] = useState<StepId | null>(null);
   const [stepLogs, setStepLogs] = useState<Record<string, string[]>>({});
   const [toast, setToast] = useState<string | null>(null);
 
@@ -241,6 +242,8 @@ export default function App() {
 
   async function performDisconnectAndSwitch() {
     setShowSwitchConfirm(false);
+    setPendingSkipStep(null);
+    setPendingReapplyStep(null);
     await api.disconnectServer().catch(() => {});
     setServer(null);
     setIpIntel(null);
@@ -315,9 +318,11 @@ export default function App() {
   function handleRequestDeployStep(step: StepId) {
     if (!server) return;
     const statuses = server.statuses || {};
-    const skipped = !statuses[step]
-      ? getSkippedPrerequisites(step, statuses, server.architecture)
-      : [];
+    if (statuses[step]) {
+      setPendingReapplyStep(step);
+      return;
+    }
+    const skipped = getSkippedPrerequisites(step, statuses, server.architecture);
     if (skipped.length > 0) {
       setPendingSkipStep(step);
       return;
@@ -603,6 +608,43 @@ export default function App() {
                   }}
                 >
                   仍要跨步骤执行
+                </button>
+              </div>
+            </div>
+          </div>
+        );
+      })()}
+
+      {pendingReapplyStep && (() => {
+        const targetMeta = STEP_CATALOG.find((s) => s.id === pendingReapplyStep);
+        return (
+          <div className="modal-backdrop">
+            <div className="modal-card">
+              <h3>确认重新应用？</h3>
+              <div className="alert warn">
+                步骤 {targetMeta?.number}（{targetMeta?.title}）已完成，通常无需重复执行。
+              </div>
+              <p className="modal-desc">
+                仅当你修改了相关配置（如自定义参数、Magpie 连接方案）或需要排查修复异常时，才建议重新应用该步骤。
+              </p>
+              <div className="modal-actions">
+                <button
+                  type="button"
+                  className="primary-btn"
+                  onClick={() => setPendingReapplyStep(null)}
+                >
+                  取消
+                </button>
+                <button
+                  type="button"
+                  className="secondary-btn"
+                  onClick={() => {
+                    const stepToRun = pendingReapplyStep;
+                    setPendingReapplyStep(null);
+                    void runSingleStep(stepToRun);
+                  }}
+                >
+                  仍要重新应用
                 </button>
               </div>
             </div>
