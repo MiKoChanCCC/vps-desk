@@ -1,5 +1,7 @@
 # VPS Desk
+> 面向 **Windows 10/11** 与 **macOS 13+（Apple Silicon / Intel）** 的 Ubuntu VPS 一键环境配置与安全远程桌面客户端（基于 Tauri v2 + Rust + React）。
 
+---
 
 
 ## 自用VPS
@@ -17,9 +19,7 @@
 
 ---
 
-> 面向 **Windows 10/11** 与 **macOS 13+（Apple Silicon / Intel）** 的 Ubuntu VPS 一键环境配置与安全远程桌面客户端（基于 Tauri v2 + Rust + React）。
 
----
 ## 核心特性
 
 ### 1. 安全的 SSH 连接与实时网络状态
