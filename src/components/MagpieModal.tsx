@@ -212,7 +212,7 @@ export function MagpieModal({
           )}
           {info.mode === "direct_ip" && (
             <>
-              安全说明：端口 <code>{info.webPort}</code> 仅绑定 VPS 回环；请在 VPS 云厂商安全组放行 TCP <code>{info.gatewayPort}</code>（建议仅对上述白名单 IP 放行）。家庭宽带公网 IP 变动时，点击下方「切换连接方式」更新白名单并重新应用步骤 6 即可。
+              安全说明：端口 <code>{info.webPort}</code> 仅绑定 VPS 回环；VPS 系统内防火墙已自动放行 TCP <code>{info.gatewayPort}</code>，仅当使用阿里云 / 腾讯云 / AWS 等带外层安全组的云厂商时，才需在控制台放行（建议仅对上述白名单 IP 放行）。家庭宽带公网 IP 变动时，点击下方「切换连接方式」更新白名单并重新应用步骤 6 即可。
             </>
           )}
           {info.mode === "ssh_tunnel" && (

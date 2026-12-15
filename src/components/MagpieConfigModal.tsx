@@ -143,7 +143,7 @@ export function MagpieConfigModal({
             </div>
             <p className="mode-card-desc">
               <strong>开关机无需重连 · 零额外软件。</strong>
-              容器通过 <code>MAGPIE_ALLOW_IPS</code> 仅放行下方指定的来源 IP（其他 IP 直接返回 403），需在 VPS 云厂商安全组放行 TCP <code>3425</code>。
+              容器通过 <code>MAGPIE_ALLOW_IPS</code> 仅放行下方指定的来源 IP（其他 IP 直接返回 403）。VPS 系统内防火墙会自动放行；仅当使用阿里云 / 腾讯云 / AWS 等带外层安全组的云厂商时，才需在控制台放行 TCP <code>3425</code>。
             </p>
 
             {mode === "direct_ip" && (
