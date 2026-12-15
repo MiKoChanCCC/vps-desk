@@ -105,5 +105,11 @@ npx tauri build
 
 ## 许可
 
-基于 [MIT License](LICENSE) 开源。
+本项目采用 [PolyForm Noncommercial License 1.0.0](LICENSE)（仅限个人与非商业用途）：
+
+- 允许个人非商业自用、学习与修改；
+- **禁止任何商业用途**（包括但不限于售卖、打包进付费服务/课程或商业引流）；
+- 任何复制或分发均须保留本许可协议与下方版权声明（详见 [NOTICE](NOTICE)）：
+
+> Required Notice: Copyright (c) 2026 MiKoChanCCC (https://github.com/MiKoChanCCC) — VPS Desk (https://github.com/MiKoChanCCC/vps-desk)
 

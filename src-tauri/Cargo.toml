@@ -5,7 +5,7 @@ description = "Cross-platform Ubuntu VPS environment provisioning and SSH-tunnel
 authors = ["MiKoChanCCC <https://github.com/MiKoChanCCC>"]
 homepage = "https://github.com/MiKoChanCCC"
 repository = "https://github.com/MiKoChanCCC/vps-desk"
-license = "MIT"
+license = "PolyForm-Noncommercial-1.0.0"
 edition = "2021"
 
 [lib]
