@@ -184,6 +184,52 @@ def desktop_font_packages(locale):
     return packages
 
 
+def upsert_ini_section_keys(text, section, updates):
+    lines = text.splitlines()
+    out = []
+    in_section = False
+    found_section = False
+    remaining = dict(updates)
+    section_header = f"[{section}]"
+
+    def flush_remaining():
+        for k, v in remaining.items():
+            out.append(f"{k}={v}")
+        remaining.clear()
+
+    for line in lines:
+        stripped = line.strip()
+        if stripped.startswith("[") and stripped.endswith("]"):
+            if in_section:
+                flush_remaining()
+            in_section = stripped.lower() == section_header.lower()
+            if in_section:
+                found_section = True
+            out.append(line)
+            continue
+
+        if in_section:
+            matched_key = None
+            for k in list(remaining.keys()):
+                if re.match(rf"^\s*[#;]?\s*{re.escape(k)}\s*=", line):
+                    matched_key = k
+                    break
+            if matched_key is not None:
+                out.append(f"{matched_key}={remaining.pop(matched_key)}")
+                continue
+        out.append(line)
+
+    if in_section:
+        flush_remaining()
+    elif not found_section:
+        if out and out[-1].strip():
+            out.append("")
+        out.append(section_header)
+        flush_remaining()
+
+    return "\n".join(out) + "\n"
+
+
 def rewrite_xrdp_ini(text):
     updated, count = re.subn(
         r"(?m)^port=(?:3389|tcp://[^\n]+:3389)\s*$",
@@ -193,20 +239,45 @@ def rewrite_xrdp_ini(text):
     )
     if count != 1:
         raise RuntimeError("无法安全识别 xrdp 监听设置，未修改 /etc/xrdp/xrdp.ini。")
+    updated = upsert_ini_section_keys(
+        updated,
+        "Globals",
+        {
+            "allow_channels": "true",
+        },
+    )
+    updated = upsert_ini_section_keys(
+        updated,
+        "Channels",
+        {
+            "cliprdr": "true",
+            "rdpdr": "true",
+            "drdynvc": "true",
+        },
+    )
     return updated
 
 
 def rewrite_sesman_ini(text):
-    desired = {
-        "AllowRootLogin": "false",
-        "MaxSessions": "1",
-        "KillDisconnected": "false",
-        "DisconnectedTimeLimit": "0",
-        "IdleTimeLimit": "0",
-    }
-    updated = text
-    for key, value in desired.items():
-        updated = re.sub(rf"(?m)^{key}=.*$", f"{key}={value}", updated)
+    updated = upsert_ini_section_keys(
+        text,
+        "Security",
+        {
+            "AllowRootLogin": "false",
+            "RestrictOutboundClipboard": "none",
+            "RestrictInboundClipboard": "none",
+        },
+    )
+    updated = upsert_ini_section_keys(
+        updated,
+        "Sessions",
+        {
+            "MaxSessions": "1",
+            "KillDisconnected": "false",
+            "DisconnectedTimeLimit": "0",
+            "IdleTimeLimit": "0",
+        },
+    )
     return updated
 
 
@@ -630,6 +701,8 @@ def setup_desktop(options):
         "x11-utils",
         "x11-xserver-utils",
         "xinput",
+        "xclip",
+        "xsel",
         "xdg-user-dirs",
         *font_pkgs,
     ]
@@ -663,7 +736,7 @@ def setup_desktop(options):
 
     log("正在等待 xrdp 完成初始化并监听 127.0.0.1:3389…")
     wait_xrdp_loopback_ready(timeout=12.0)
-    log("步骤 3 完成：XFCE 与 xrdp 已就绪，仅监听 127.0.0.1:3389。")
+    log("步骤 3 完成：XFCE 与 xrdp 已就绪，仅监听 127.0.0.1:3389，并已启用双向剪贴板通道。")
 
 
 def setup_chrome(options):

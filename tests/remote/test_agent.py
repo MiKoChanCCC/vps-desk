@@ -36,11 +36,18 @@ class AgentUnitTests(unittest.TestCase):
         )
 
     def test_rewrite_xrdp_ini_forces_loopback_only(self):
-        sample = "[Globals]\nini_version=1\nport=3389\nsecurity_layer=negotiate\n"
+        sample = (
+            "[Globals]\nini_version=1\nport=3389\nallow_channels=false\nsecurity_layer=negotiate\n"
+            "[Channels]\ncliprdr=false\n"
+        )
         updated = agent.rewrite_xrdp_ini(sample)
         self.assertIn("port=tcp://127.0.0.1:3389\n", updated)
         self.assertNotIn("port=3389\n", updated)
-        # Idempotent when already loopback
+        self.assertIn("allow_channels=true\n", updated)
+        self.assertIn("cliprdr=true\n", updated)
+        self.assertIn("rdpdr=true\n", updated)
+        self.assertIn("drdynvc=true\n", updated)
+        # Idempotent when already loopback + clipboard enabled
         self.assertEqual(agent.rewrite_xrdp_ini(updated), updated)
         # Refuses non-standard custom port
         with self.assertRaises(RuntimeError):
@@ -71,16 +78,20 @@ class AgentUnitTests(unittest.TestCase):
 
     def test_rewrite_sesman_ini_enforces_no_root_and_persistence(self):
         sample = (
-            "[Security]\nAllowRootLogin=true\n"
+            "[Security]\nAllowRootLogin=true\n;RestrictOutboundClipboard=all\n"
             "[Sessions]\nMaxSessions=50\nKillDisconnected=true\n"
             "DisconnectedTimeLimit=60\nIdleTimeLimit=120\n"
         )
         updated = agent.rewrite_sesman_ini(sample)
         self.assertIn("AllowRootLogin=false", updated)
+        self.assertIn("RestrictOutboundClipboard=none", updated)
+        self.assertIn("RestrictInboundClipboard=none", updated)
         self.assertIn("MaxSessions=1", updated)
         self.assertIn("KillDisconnected=false", updated)
         self.assertIn("DisconnectedTimeLimit=0", updated)
         self.assertIn("IdleTimeLimit=0", updated)
+        # Idempotent
+        self.assertEqual(agent.rewrite_sesman_ini(updated), updated)
 
     def test_update_hosts_line_replaces_or_appends_127_0_1_1(self):
         replaced = agent.update_hosts_content("127.0.0.1 localhost\n127.0.1.1 oldhost\n", "dev-1234")
