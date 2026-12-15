@@ -1,3 +1,6 @@
+// VPS Desk — Copyright (c) 2026 MiKoChanCCC (https://github.com/MiKoChanCCC)
+// Repository: https://github.com/MiKoChanCCC/vps-desk
+
 use crate::intel::ip_lookup::{detect_local_public_ip as probe_local_ip, lookup_ip};
 use crate::models::{
     ConnectOutcome, ConnectRequest, DeployLogEvent, DeployStepRequest, HotspotStatus,

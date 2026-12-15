@@ -1,3 +1,9 @@
+// VPS Desk — Copyright (c) 2026 MiKoChanCCC (https://github.com/MiKoChanCCC)
+// Repository: https://github.com/MiKoChanCCC/vps-desk
+
+pub const APP_AUTHOR_URL: &str = "https://github.com/MiKoChanCCC";
+pub const APP_REPO_URL: &str = "https://github.com/MiKoChanCCC/vps-desk";
+
 pub mod commands;
 pub mod intel;
 pub mod models;

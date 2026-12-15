@@ -2,7 +2,9 @@
 name = "vps-desk"
 version = "0.1.2"
 description = "Cross-platform Ubuntu VPS environment provisioning and SSH-tunneled Remote Desktop client"
-authors = ["VPS Desk Contributors"]
+authors = ["MiKoChanCCC <https://github.com/MiKoChanCCC>"]
+homepage = "https://github.com/MiKoChanCCC"
+repository = "https://github.com/MiKoChanCCC/vps-desk"
 license = "MIT"
 edition = "2021"
 

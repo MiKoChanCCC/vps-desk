@@ -1,3 +1,6 @@
+// VPS Desk — Copyright (c) 2026 MiKoChanCCC (https://github.com/MiKoChanCCC)
+// Repository: https://github.com/MiKoChanCCC/vps-desk
+
 import { useCallback, useEffect, useState } from "react";
 import { AccountModal } from "./components/AccountModal";
 import { CredentialsModal } from "./components/CredentialsModal";

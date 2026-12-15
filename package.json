@@ -2,6 +2,15 @@
   "name": "vps-desk",
   "private": true,
   "version": "0.1.2",
+  "author": {
+    "name": "MiKoChanCCC",
+    "url": "https://github.com/MiKoChanCCC"
+  },
+  "homepage": "https://github.com/MiKoChanCCC/vps-desk",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/MiKoChanCCC/vps-desk.git"
+  },
   "type": "module",
   "scripts": {
     "dev": "vite",

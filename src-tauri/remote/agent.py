@@ -1,5 +1,13 @@
 #!/usr/bin/env python3
-"""VPS Desk zero-dependency Ubuntu remote provisioning agent."""
+"""VPS Desk zero-dependency Ubuntu remote provisioning agent.
+
+Author: MiKoChanCCC (https://github.com/MiKoChanCCC)
+Repository: https://github.com/MiKoChanCCC/vps-desk
+"""
+
+__author__ = "MiKoChanCCC"
+__homepage__ = "https://github.com/MiKoChanCCC"
+__repository__ = "https://github.com/MiKoChanCCC/vps-desk"
 
 import base64
 import hashlib
