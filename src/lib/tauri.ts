@@ -8,6 +8,7 @@ import type {
   HotspotStatus,
   IpIntelligence,
   MagpieInfo,
+  RdpClipboardStatus,
   RdpLaunchOutcome,
   RdpPreferences,
   SavedProfileView,
@@ -38,6 +39,7 @@ export const api = {
   getMagpieInfo: () => invoke<MagpieInfo>("get_magpie_info"),
   startMagpieTunnel: () => invoke<MagpieInfo>("start_magpie_tunnel"),
   stopMagpieTunnel: () => invoke<MagpieInfo>("stop_magpie_tunnel"),
+  getRdpClipboardStatus: () => invoke<RdpClipboardStatus>("get_rdp_clipboard_status"),
   getRdpPreferences: () => invoke<RdpPreferences>("get_rdp_preferences"),
   saveRdpPreferences: (prefs: RdpPreferences) =>
     invoke<void>("save_rdp_preferences", { prefs }),

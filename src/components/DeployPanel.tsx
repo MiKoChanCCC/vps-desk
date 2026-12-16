@@ -4,6 +4,7 @@ import {
   getNextRecommendedStep,
   isChromeSupported,
   magpieModeLabel,
+  needsHotspotStop,
   STEP_CATALOG,
 } from "../lib/deployState";
 import type {
@@ -60,6 +61,7 @@ export function DeployPanel({
   onStopHotspot,
 }: DeployPanelProps) {
   const statuses = server.statuses || {};
+  const canStopHotspot = needsHotspotStop(hotspotStatus);
   const chromeSupported = isChromeSupported(server.architecture);
   const localeReady = Boolean(localeConfig?.timezone && localeConfig?.locale);
   const nextStep = getNextRecommendedStep(statuses, server.architecture);
@@ -115,8 +117,11 @@ export function DeployPanel({
       const ssid = hotspotStatus?.ssid || wireguardConfig.ssid || "VPS-Desk-Hotspot";
       const egress = hotspotStatus?.vpsEgressIp || server.observedEgressIp || server.ingressIp;
       if (hotspotStatus?.active) {
-        return `热点运行中 · Wi-Fi：${ssid} · 密码：${wireguardConfig.passphrase} · 移动设备出口 IP：${egress}`;
+        if (hotspotStatus.systemSharing) return hotspotStatus.platformNote;
+        return `热点运行中 · Wi-Fi：${ssid} · 密码：${hotspotStatus.passphrase} · VPS 出口 IP：${egress} · ${hotspotStatus.platformNote}`;
       }
+      if (canStopHotspot) return "热点未完整启动，请点击「关闭」清理隧道和网络设置。";
+      if (hotspotStatus?.systemSharing) return `UDP ${port} · 请先在 macOS 设置中开启 Wi-Fi 互联网共享。`;
       if (server.wireguardReady) {
         return `VPS 服务端已就绪（UDP ${port}）· 热点：${ssid} · 点击「启动」在本机开启 VPS 出口热点`;
       }
@@ -236,8 +241,8 @@ export function DeployPanel({
                         {hotspotStatus?.active ? "热点详情" : "热点设置"}
                       </button>
                     )}
-                    {step.id === "wireguard" && done ? (
-                      hotspotStatus?.active ? (
+                    {step.id === "wireguard" && (done || canStopHotspot) ? (
+                      canStopHotspot ? (
                         <button
                           type="button"
                           className="danger-btn small"

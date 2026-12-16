@@ -12,6 +12,7 @@ interface WorkspaceSidebarProps {
   ipIntelLoading: boolean;
   egressProbing: boolean;
   rdpLaunching: boolean;
+  clipboardHint: string | null;
   onRefreshEgress: () => void;
   onOpenDesktop: () => void;
   onOpenRdpSettings: () => void;
@@ -26,6 +27,7 @@ export function WorkspaceSidebar({
   ipIntelLoading,
   egressProbing,
   rdpLaunching,
+  clipboardHint,
   onRefreshEgress,
   onOpenDesktop,
   onOpenRdpSettings,
@@ -181,6 +183,9 @@ export function WorkspaceSidebar({
               打开本机 SSH 终端
             </button>
           </div>
+          {server.desktopReady && clipboardHint && (
+            <div className="inline-hint" role="status">{clipboardHint}</div>
+          )}
         </section>
       </div>
     </header>

@@ -114,6 +114,7 @@ pub fn run() {
             commands::get_magpie_info,
             commands::start_magpie_tunnel,
             commands::stop_magpie_tunnel,
+            rdp::clipboard::get_rdp_clipboard_status,
             commands::get_rdp_preferences,
             commands::save_rdp_preferences,
             commands::get_wireguard_config,

@@ -1,4 +1,5 @@
 import { useState } from "react";
+import { validateHotspotWifi } from "../lib/deployState";
 import type { HotspotStatus, WireGuardConfig, WireGuardInfo } from "../types/api";
 
 interface WireGuardModalProps {
@@ -49,12 +50,9 @@ export function WireGuardModal({
       return null;
     }
     const cleanSsid = ssid.trim();
-    if (!cleanSsid || cleanSsid.length > 32) {
-      setError("热点 Wi-Fi 名称（SSID）须为 1–32 个字符。");
-      return null;
-    }
-    if (passphrase.length < 8 || passphrase.length > 63) {
-      setError("热点 Wi-Fi 密码须为 8–63 位可见 ASCII 字符（WPA2 要求）。");
+    const wifiError = validateHotspotWifi(cleanSsid, passphrase);
+    if (wifiError) {
+      setError(wifiError);
       return null;
     }
     return {
@@ -95,7 +93,7 @@ export function WireGuardModal({
         </div>
 
         <p className="modal-desc">
-          启动后，本机将建立到这台 VPS 的 WireGuard 隧道并开启 Wi-Fi 移动热点，通过系统共享转发（ICS / pf NAT）让连接该热点的手机/平板全部使用 VPS 出口 IP（<code>{vpsEgressIp || "探测中"}</code>）。
+          Windows 会自动开启移动热点。macOS 请先在「系统设置 → 通用 → 共享」中开启 Wi-Fi 互联网共享，使用系统设置中的名称和密码。
         </p>
 
         {hotspotStatus && !hotspotStatus.wireguardInstalled && (
@@ -111,7 +109,7 @@ export function WireGuardModal({
         )}
 
         <div className="field-row" style={{ marginBottom: 12 }}>
-          <label className="field grow">
+          {!hotspotStatus?.systemSharing && <label className="field grow">
             <span>热点 Wi-Fi 名称（SSID）</span>
             <input
               type="text"
@@ -121,7 +119,7 @@ export function WireGuardModal({
               placeholder="VPS-Desk-Hotspot"
               disabled={Boolean(hotspotStatus?.active)}
             />
-          </label>
+          </label>}
 
           <label className="field" style={{ width: 165 }}>
             <span>WireGuard UDP 端口</span>
@@ -136,7 +134,7 @@ export function WireGuardModal({
           </label>
         </div>
 
-        <label className="field" style={{ marginBottom: 14 }}>
+        {!hotspotStatus?.systemSharing && <label className="field" style={{ marginBottom: 14 }}>
           <span>热点 Wi-Fi 密码（8–63 位 WPA2 密码）</span>
           <div className="password-input-wrap">
             <input
@@ -162,7 +160,7 @@ export function WireGuardModal({
               {copied === "pass" ? "已复制" : "复制"}
             </button>
           </div>
-        </label>
+        </label>}
 
         {wgInfo && (
           <div className="cred-rows">
@@ -173,9 +171,9 @@ export function WireGuardModal({
               </div>
             </div>
             <div className="cred-row">
-              <span>移动设备出口 IP</span>
+              <span>VPS 预期出口 IPv4</span>
               <div className="cred-val">
-                <code>{vpsEgressIp || wgInfo.endpointHost}</code>
+                <code>{hotspotStatus?.active ? hotspotStatus.vpsEgressIp : vpsEgressIp || "待探测"}</code>
               </div>
             </div>
             <div className="cred-row">
@@ -184,9 +182,10 @@ export function WireGuardModal({
                 <button
                   type="button"
                   className="ghost-btn small"
+                  disabled={!wgInfo.clientConfig}
                   onClick={() => void copy("conf", wgInfo.clientConfig)}
                 >
-                  {copied === "conf" ? "已复制配置" : "复制 .conf"}
+                  {!wgInfo.clientConfig ? "首次启动后可复制" : copied === "conf" ? "已复制配置" : "复制 .conf"}
                 </button>
               </div>
             </div>
@@ -211,7 +210,7 @@ export function WireGuardModal({
         </div>
 
         <div className="alert info">
-          点击「启动 / 关闭」时会请求一次本机管理员授权（UAC）以配置 WireGuard 网卡与热点共享，并自动检测 UDP 握手状态。
+          Windows 启动期间会临时指定隧道 DNS，并检查本机 HTTPS 出口与热点网关。关闭后恢复原有解析设置。
         </div>
 
         {error && <div className="alert error">{error}</div>}

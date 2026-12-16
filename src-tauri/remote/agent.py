@@ -59,6 +59,7 @@ WG_DEFAULT_PORT = 51820
 WG_SERVER_IP = "10.66.66.1/24"
 WG_CLIENT_IP = "10.66.66.2/32"
 WG_SUBNET = "10.66.66.0/24"
+WG_FORWARD_PATH = Path("/etc/sysctl.d/99-vps-desk-wireguard.conf")
 WG_CONF_PATH = Path("/etc/wireguard/wg0.conf")
 
 _LOG_FILE = None
@@ -1076,11 +1077,13 @@ def install_magpie_claude_code():
         raise RuntimeError(f"Magpie 容器内安装 Claude Code CLI 失败：{output[-600:]}")
 
 
-def is_ufw_active():
+def is_ufw_active(strict=False):
     if shutil.which("ufw") is None:
         return False
     c_env = {**os.environ, "LC_ALL": "C", "LANG": "C"}
     proc = run(["ufw", "status"], check=False, timeout=8, env=c_env)
+    if strict and (proc.returncode or not re.search(r"^Status: (?:active|inactive)$", proc.stdout, re.MULTILINE)):
+        raise RuntimeError("无法确认 UFW 状态，请检查防火墙服务。")
     return "Status: active" in (proc.stdout or "")
 
 
@@ -1318,13 +1321,13 @@ def render_wg_server_conf(server_privkey, client_pubkey, preshared_key, listen_p
     )
 
 
-def render_wg_client_conf(client_privkey, server_pubkey, preshared_key, endpoint_host, listen_port):
+def render_wg_client_conf(client_privkey, server_pubkey, preshared_key, endpoint_host, listen_port, client_ip=WG_CLIENT_IP):
     port = validate_wg_port(listen_port)
     endpoint = format_host_port(endpoint_host, port)
     return (
         "[Interface]\n"
         f"PrivateKey = {client_privkey}\n"
-        f"Address = {WG_CLIENT_IP}\n"
+        f"Address = {client_ip}\n"
         "DNS = 1.1.1.1, 8.8.8.8\n"
         "MTU = 1280\n\n"
         "[Peer]\n"
@@ -1346,122 +1349,356 @@ def read_wireguard_config():
         return None
 
 
-def wireguard_interface_running():
+def wireguard_interface_running(name=WG_INTERFACE):
     if shutil.which("wg") is None:
         return False
-    proc = run(["wg", "show", WG_INTERFACE], check=False, timeout=8)
-    return proc.returncode == 0 and bool(proc.stdout.strip())
+    proc = run(["wg", "show", name, "public-key"], check=False, timeout=8)
+    return proc.returncode == 0 and proc.stdout.strip() not in ("", "(none)")
+
+
+def choose_wg_network(routes):
+    used = []
+    for route in routes:
+        dest = route.get("dst", "default")
+        if dest not in ("default", "0.0.0.0/0"):
+            used.append(ipaddress.ip_network(dest, strict=False))
+    candidates = [WG_SUBNET] + [f"10.66.{i}.0/24" for i in range(1, 255)]
+    candidates += [f"172.29.{i}.0/24" for i in range(1, 255)]
+    for subnet in candidates:
+        network = ipaddress.ip_network(subnet)
+        if all(not network.overlaps(other) for other in used):
+            return subnet
+    raise RuntimeError("没有可用的 WireGuard IPv4 子网，请检查现有路由。")
+
+
+def wg_interface(record):
+    name = record.get("interface", WG_INTERFACE)
+    if not re.fullmatch(r"wg0|vpsdesk[0-9]{0,3}", name):
+        raise RuntimeError("WireGuard 接口名称无效。")
+    return name
+
+
+def wg_path(name):
+    return WG_CONF_PATH.with_name(f"{name}.conf")
+
+
+def select_wg_interface():
+    names = set(run(["wg", "show", "interfaces"]).stdout.split())
+    names.update(item["ifname"] for item in json.loads(run(["ip", "-j", "link", "show"]).stdout))
+    for i in range(100):
+        name = "vpsdesk" + (str(i) if i else "")
+        path = wg_path(name)
+        if name not in names and not path.exists() and not path.is_symlink():
+            return name
+    raise RuntimeError("没有可用的 WireGuard 接口名。")
+
+
+def check_wg_owner(record):
+    name = wg_interface(record)
+    path = wg_path(name)
+    if path.is_symlink() or not path.is_file():
+        raise RuntimeError(f"无法核对 {path} 的归属，请检查配置。")
+    content = path.read_text(encoding="utf-8")
+    digest = record.get("configHash")
+    if digest:
+        owned = hashlib.sha256(content.encode()).hexdigest() == digest
+    else:
+        # Only migrate an exact match of the old single-peer configuration.
+        owned = content == render_wg_server_conf(
+            record["serverPrivateKey"], record["clientPublicKey"], record["presharedKey"],
+            record["listenPort"], record["outboundInterface"],
+        )
+    if not owned:
+        raise RuntimeError(f"{path} 已被其他程序或用户修改，请先核对，已保留现有配置。")
+    if wireguard_interface_running(name):
+        current = run(["wg", "show", name, "public-key"]).stdout.strip()
+        peers = set(run(["wg", "show", name, "peers"]).stdout.split())
+        expected = set(re.findall(r"^PublicKey = (.+)$", content, re.MULTILINE))
+        if current != record["serverPublicKey"] or peers != expected:
+            raise RuntimeError(f"{name} 运行中的密钥或设备与配置文件不一致。")
+    return content
+
+
+def wg_key_pair():
+    private = run(["wg", "genkey"]).stdout.strip()
+    public = run(["wg", "pubkey"], stdin=private + "\n").stdout.strip()
+    return private, public
+
+
+def wg_device_id(value):
+    if not re.fullmatch(r"[a-f0-9]{32}", value or ""):
+        raise RuntimeError("本机 WireGuard 设备标识无效。")
+    return value
+
+
+def wg_clients(record):
+    if "clients" not in record:
+        record["clients"] = {"legacy": {
+            "public": record["clientPublicKey"], "private": record["clientPrivateKey"],
+            "psk": record["presharedKey"], "address": WG_CLIENT_IP,
+        }}
+    return record["clients"]
+
+
+def add_wg_client(record, device):
+    clients = wg_clients(record)
+    if device in clients:
+        return clients[device]
+    network = ipaddress.ip_network(record.get("subnet", WG_SUBNET))
+    taken = {c["address"] for c in clients.values()}
+    for index in range(2, network.num_addresses - 1):
+        address = f"{network[index]}/32"
+        if address not in taken:
+            private, public = wg_key_pair()
+            peer = {"public": public, "private": private, "address": address,
+                    "psk": run(["wg", "genpsk"]).stdout.strip()}
+            clients[device] = peer
+            return peer
+    raise RuntimeError("WireGuard 子网的客户端地址已用完。")
+
+
+def peer_section(peer):
+    return (f"\n[Peer]\nPublicKey = {peer['public']}\n"
+            f"PresharedKey = {peer['psk']}\nAllowedIPs = {peer['address']}\n")
+
+
+def wg_rules(record):
+    iface = record["outboundInterface"]
+    if not re.fullmatch(r"[A-Za-z0-9_.:-]{1,15}", iface):
+        raise RuntimeError("出口网卡名称无效。")
+    network = ipaddress.ip_network(record["subnet"])
+    rules = [
+        ("filter", "FORWARD", f"-i %i -o {iface} -s {network} -j ACCEPT"),
+        ("filter", "FORWARD", f"-i {iface} -o %i -d {network} -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT"),
+        ("nat", "POSTROUTING", f"-s {network} -o {iface} -j MASQUERADE"),
+        ("mangle", "FORWARD", "-i %i -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu"),
+    ]
+    return [(table, chain, f"-m comment --comment vps-desk-%i {rule}") for table, chain, rule in rules]
+
+
+def cleanup_partial_wg_rules(record):
+    # A failed PostUp may leave earlier rules installed without running PostDown.
+    for table, chain, rule in wg_rules(record):
+        spec = [chain, *rule.replace("%i", wg_interface(record)).split()]
+        prefix = ["iptables", "-w", "5", "-t", table]
+        if run([*prefix, "-C", *spec], check=False).returncode == 0:
+            run([*prefix, "-D", *spec])
+
+
+def managed_server_conf(record):
+    network = ipaddress.ip_network(record["subnet"])
+    lines = ["[Interface]", f"Address = {network[1]}/{network.prefixlen}",
+             f"ListenPort = {record['listenPort']}", f"PrivateKey = {record['serverPrivateKey']}",
+             "SaveConfig = false"]
+    for table, chain, rule in wg_rules(record):
+        prefix = f"iptables -w 5 -t {table}"
+        spec = f"{chain} {rule}"
+        lines.append(f"PostUp = {prefix} -C {spec} 2>/dev/null || {prefix} -A {spec}")
+        lines.append(f"PostDown = {prefix} -D {spec} 2>/dev/null || true")
+    return "\n".join(lines) + "\n" + "".join(peer_section(c) for c in wg_clients(record).values())
+
+
+def save_wg_record(record, config):
+    record["configHash"] = hashlib.sha256(config.encode()).hexdigest()
+    atomic_write(STATE / "wireguard.json", json.dumps(record, ensure_ascii=False), mode=0o600)
+
+
+def register_wg_peer(record, device):
+    name = wg_interface(record)
+    original = check_wg_owner(record)
+    if device in wg_clients(record):
+        return
+    peer = add_wg_client(record, device)
+    config = original + peer_section(peer)
+    path = wg_path(name)
+    # Add one peer without restarting other computers' sessions.
+    atomic_write(path, config, mode=0o600)
+    try:
+        run(["wg", "set", name, "peer", peer["public"], "preshared-key", "/dev/stdin",
+             "allowed-ips", peer["address"]], stdin=peer["psk"] + "\n", timeout=5)
+        save_wg_record(record, config)
+    except Exception:
+        atomic_write(path, original, mode=0o600)
+        run(["wg", "set", name, "peer", peer["public"], "remove"], timeout=5)
+        raise
+
+
+def wg_egress_interface(source=None, interface=None):
+    args = ["ip", "-4", "route", "get", "1.1.1.1"]
+    if source:
+        args.extend(["from", source, "iif", interface])
+    return detect_default_ipv4_interface(run(args, timeout=8).stdout)
+
+
+def check_wg_service(record):
+    name = wg_interface(record)
+    if run(["wg", "show", name, "listen-port"]).stdout.strip() != str(record["listenPort"]):
+        raise RuntimeError(f"{name} 的实际 UDP 端口和配置不一致。")
+    if run(["wg", "show", name, "public-key"]).stdout.strip() != record["serverPublicKey"]:
+        raise RuntimeError(f"{name} 的实际密钥和配置不一致。")
+    if run(["sysctl", "-n", "net.ipv4.ip_forward"]).stdout.strip() != "1":
+        raise RuntimeError("VPS IPv4 转发未启用。")
+    source = str(ipaddress.ip_network(record["subnet"])[2])
+    if wg_egress_interface(source, name) != record["outboundInterface"]:
+        raise RuntimeError("VPS 的转发路由与 NAT 网卡不一致，请检查策略路由。")
+    for table, chain, rule in wg_rules(record):
+        run(["iptables", "-w", "5", "-t", table, "-C", chain, *rule.replace("%i", name).split()])
+
+
+def ufw_status():
+    return run(["ufw", "status", "numbered"], env={**os.environ, "LC_ALL": "C"}, timeout=12).stdout
+
+
+def remove_wg_ufw(tag):
+    # A rule may exist for both address families. Delete from the bottom up.
+    numbers = re.findall(r"^\[\s*(\d+)\].*# " + re.escape(tag) + r"\s*$", ufw_status(), re.MULTILINE)
+    for number in sorted(map(int, numbers), reverse=True):
+        run(["ufw", "--force", "delete", str(number)], timeout=15)
+
+
+def restore_wg_file(path, previous):
+    if previous is None:
+        path.unlink(missing_ok=True)
+    else:
+        atomic_write(path, previous, mode=0o600)
 
 
 def setup_wireguard(options):
-    saved = read_wireguard_config() or {}
-    listen_port = validate_wg_port(options.get("listenPort") or saved.get("listenPort") or WG_DEFAULT_PORT)
-    public_host = (options.get("publicHost") or saved.get("publicHost") or "").strip()
-
-    log("正在安装 WireGuard 服务端组件（wireguard-tools、iptables）…")
-    apt(["wireguard-tools", "iptables", "iproute2"])
-
-    out_iface = detect_default_ipv4_interface()
-    log(f"检测到 VPS 默认 IPv4 出口网卡：{out_iface}")
-
-    server_priv = saved.get("serverPrivateKey") or ""
-    server_pub = saved.get("serverPublicKey") or ""
-    client_priv = saved.get("clientPrivateKey") or ""
-    client_pub = saved.get("clientPublicKey") or ""
-    preshared = saved.get("presharedKey") or ""
-
-    if not (server_priv and server_pub and client_priv and client_pub and preshared):
-        log("正在生成 WireGuard 服务端/客户端密钥对与预共享密钥…")
-        server_priv = run(["wg", "genkey"]).stdout.strip()
-        server_pub = run(["wg", "pubkey"], stdin=f"{server_priv}\n").stdout.strip()
-        client_priv = run(["wg", "genkey"]).stdout.strip()
-        client_pub = run(["wg", "pubkey"], stdin=f"{client_priv}\n").stdout.strip()
-        preshared = run(["wg", "genpsk"]).stdout.strip()
-
-    log("正在开启 IPv4 转发并写入 /etc/wireguard/wg0.conf…")
-    atomic_write("/etc/sysctl.d/99-vps-desk-wireguard.conf", "net.ipv4.ip_forward=1\n", mode=0o644)
-    run(["sysctl", "-w", "net.ipv4.ip_forward=1"], timeout=15)
-
-    WG_CONF_PATH.parent.mkdir(parents=True, exist_ok=True)
-    os.chmod(WG_CONF_PATH.parent, 0o700)
-    server_conf = render_wg_server_conf(server_priv, client_pub, preshared, listen_port, out_iface)
-    atomic_write(WG_CONF_PATH, server_conf, mode=0o600)
-
-    log("正在启动并验证 wg-quick@wg0 服务…")
-    run(["systemctl", "enable", f"wg-quick@{WG_INTERFACE}"], timeout=20)
-    run(["systemctl", "restart", f"wg-quick@{WG_INTERFACE}"], timeout=30)
-
-    if not wireguard_interface_running():
-        status_out = run(
-            ["systemctl", "status", f"wg-quick@{WG_INTERFACE}", "--no-pager"],
-            check=False,
-            timeout=10,
-        ).stdout
-        raise RuntimeError(f"WireGuard 接口 {WG_INTERFACE} 启动失败：{status_out[-600:]}")
-
-    if is_ufw_active():
-        log(f"检测到 VPS 已启用 UFW，正在追加放行 UDP {listen_port}…")
-        run(
-            ["ufw", "allow", f"{listen_port}/udp", "comment", "VPS Desk WireGuard"],
-            check=False,
-            timeout=15,
-            env={**os.environ, "LC_ALL": "C", "LANG": "C"},
-        )
-
-    record = {
-        "listenPort": listen_port,
-        "publicHost": public_host,
-        "outboundInterface": out_iface,
-        "serverPrivateKey": server_priv,
-        "serverPublicKey": server_pub,
-        "clientPrivateKey": client_priv,
-        "clientPublicKey": client_pub,
-        "presharedKey": preshared,
-    }
-    atomic_write(STATE / "wireguard.json", json.dumps(record, ensure_ascii=False), mode=0o600)
-    log(
-        f"步骤 7 完成：WireGuard ({WG_INTERFACE}) 已监听 UDP {listen_port}，出口 NAT 网卡 {out_iface}。"
-        f"请确保 VPS 云安全组已放行 UDP {listen_port}，随后可点击「启动」在本机开启热点。"
-    )
-
-
-def read_wireguard_info(fallback_host=""):
     saved = read_wireguard_config()
+    if not saved and (STATE / "wireguard.json").exists():
+        raise RuntimeError("WireGuard 状态文件损坏，请先恢复配置。")
+    record = saved or {}
+    port = validate_wg_port(options.get("listenPort") or record.get("listenPort") or WG_DEFAULT_PORT)
+    device = wg_device_id(options["deviceId"]) if options.get("deviceId") else "legacy"
+    log("正在检查 WireGuard 服务端、出口路由和端口…")
+    apt(["wireguard-tools", "iptables", "iproute2"])
+    original = check_wg_owner(saved) if saved else None
+    name = wg_interface(saved) if saved else select_wg_interface()
+    path = wg_path(name)
+    unit = f"wg-quick@{name}"
+    active = run(["systemctl", "is-active", "--quiet", unit], check=False).returncode == 0
+    enabled = run(["systemctl", "is-enabled", "--quiet", unit], check=False).returncode == 0
+    if wireguard_interface_running(name) != active or (not saved and (active or enabled)):
+        raise RuntimeError(f"检测到其他程序管理的接口或服务 {name}，已停止配置。")
+    if not active or port != record.get("listenPort"):
+        if run(["ss", "-H", "-lun", "sport", "=", f":{port}"]).stdout.strip():
+            raise RuntimeError(f"UDP {port} 已被占用，请在热点设置中更换端口。")
+    routes = json.loads(run(["ip", "-j", "-4", "route", "show", "table", "all"]).stdout)
     if not saved:
+        private, public = wg_key_pair()
+        record = {"serverPrivateKey": private, "serverPublicKey": public,
+                  "clients": {}, "subnet": choose_wg_network(routes)}
+    record.setdefault("subnet", WG_SUBNET)
+    record.update(interface=name, listenPort=port, outboundInterface=wg_egress_interface(),
+                  publicHost=(options.get("publicHost") or record.get("publicHost") or "").strip())
+    if active:
+        source = str(ipaddress.ip_network(record["subnet"])[2])
+        record["outboundInterface"] = wg_egress_interface(source, name)
+    add_wg_client(record, device)
+    config = managed_server_conf(record)
+    path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    forwarding = WG_FORWARD_PATH.read_text() if WG_FORWARD_PATH.exists() else None
+    previous = run(["sysctl", "-n", "net.ipv4.ip_forward"]).stdout.strip()
+    ufw = is_ufw_active(strict=True)
+    added_tag = None
+    started = False
+    try:
+        # Stop before replacing the file so wg-quick uses the original PostDown rules.
+        if active:
+            run(["systemctl", "stop", unit], timeout=30)
+        atomic_write(WG_FORWARD_PATH, "net.ipv4.ip_forward=1\n", mode=0o600)
+        run(["sysctl", "-w", "net.ipv4.ip_forward=1"], timeout=15)
+        atomic_write(path, config, mode=0o600)
+        started = True
+        run(["systemctl", "start", unit], timeout=30)
+        if ufw:
+            before = ufw_status()
+            allow = rf"^\[\s*\d+\]\s+{port}/udp\s+ALLOW(?: IN)?\s+Anywhere(?:\s|$)"
+            if not re.search(allow, before, re.MULTILINE):
+                added_tag = f"VPS Desk WireGuard {secrets.token_hex(6)}"
+                run(["ufw", "allow", f"{port}/udp", "comment", added_tag],
+                    timeout=15, env={**os.environ, "LC_ALL": "C"})
+                if not re.search(allow, ufw_status(), re.MULTILINE):
+                    raise RuntimeError(f"UFW 未确认放行 UDP {port}。")
+        check_wg_service(record)
+        if not enabled:
+            run(["systemctl", "enable", unit], timeout=20)
+        save_wg_record(record, config)
+    except Exception as exc:
+        failures = []
+
+        def restore(label, fn, *args):
+            try:
+                fn(*args)
+            except Exception:
+                failures.append(label)
+
+        if started:
+            restore("停止新服务", run, ["systemctl", "stop", unit])
+            restore("本次转发规则", cleanup_partial_wg_rules, record)
+            if not enabled:
+                restore("取消自启", run, ["systemctl", "disable", unit])
+        if added_tag:
+            restore("UFW", remove_wg_ufw, added_tag)
+        restore("配置文件", restore_wg_file, path, original)
+        restore("转发配置", restore_wg_file, WG_FORWARD_PATH, forwarding)
+        restore("转发开关", run, ["sysctl", "-w", f"net.ipv4.ip_forward={previous}"])
+        if active:
+            restore("恢复原服务", run, ["systemctl", "start", unit])
+        if failures:
+            raise RuntimeError(f"{exc}，回滚未完成：{'、'.join(failures)}") from exc
+        raise
+    log(f"已核对 {name}、UDP {port} 和出口 NAT 网卡 {record['outboundInterface']}。请确认云安全组已放行该端口。")
+
+
+def read_wireguard_info(fallback_host="", device_id="", register=False):
+    if not STATE.is_dir():
         raise RuntimeError("请先完成步骤 7：配置 WireGuard 热点。")
-    listen_port = validate_wg_port(saved.get("listenPort") or WG_DEFAULT_PORT)
-    host = (fallback_host or saved.get("publicHost") or "").strip()
-    if not host:
-        raise RuntimeError("缺少 WireGuard 连接地址（VPS 入口 IP）。")
-    client_conf = render_wg_client_conf(
-        saved["clientPrivateKey"],
-        saved["serverPublicKey"],
-        saved["presharedKey"],
-        host,
-        listen_port,
-    )
-    return {
-        "running": wireguard_interface_running(),
-        "listenPort": listen_port,
-        "endpointHost": host,
-        "endpoint": format_host_port(host, listen_port),
-        "outboundInterface": saved.get("outboundInterface", ""),
-        "serverPublicKey": saved.get("serverPublicKey", ""),
-        "clientAddress": WG_CLIENT_IP,
-        "clientConfig": client_conf,
-    }
+    with open(STATE / "install.lock", "a") as lock:
+        if fcntl:
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError as exc:
+                raise RuntimeError("服务端正在配置，请稍后重试。") from exc
+        saved = read_wireguard_config()
+        if not saved:
+            raise RuntimeError("请先完成步骤 7：配置 WireGuard 热点。")
+        device = wg_device_id(device_id) if device_id else "legacy"
+        listen_port = validate_wg_port(saved["listenPort"])
+        host = (fallback_host or saved.get("publicHost") or "").strip()
+        if not host:
+            raise RuntimeError("缺少 WireGuard 连接地址（VPS 入口 IP）。")
+        running = wireguard_interface_running(wg_interface(saved))
+        if register and running:
+            register_wg_peer(saved, device)
+        peer = wg_clients(saved).get(device)
+        client_conf = ""
+        if peer:
+            client_conf = render_wg_client_conf(
+                peer["private"], saved["serverPublicKey"], peer["psk"], host, listen_port, peer["address"]
+            )
+        return {
+            "running": running,
+            "listenPort": listen_port,
+            "endpointHost": host,
+            "endpoint": format_host_port(host, listen_port),
+            "outboundInterface": saved.get("outboundInterface", ""),
+            "serverPublicKey": saved["serverPublicKey"],
+            "clientAddress": peer["address"] if peer else "",
+            "clientConfig": client_conf,
+        }
 
 
-def stdlib_egress_probe():
-    infos = socket.getaddrinfo("api.ipify.org", 443, socket.AF_INET, socket.SOCK_STREAM)
+def stdlib_egress_probe(host="api.ipify.org"):
+    infos = socket.getaddrinfo(host, 443, socket.AF_INET, socket.SOCK_STREAM)
     if not infos:
-        raise RuntimeError("无法解析 api.ipify.org 的 IPv4 地址。")
+        raise RuntimeError("无法解析出口检测服务的 IPv4 地址。")
     addr = infos[0][4][0]
     ctx = ssl.create_default_context()
     with socket.create_connection((addr, 443), timeout=10) as raw:
-        with ctx.wrap_socket(raw, server_hostname="api.ipify.org") as tls:
+        with ctx.wrap_socket(raw, server_hostname=host) as tls:
             tls.settimeout(10)
-            tls.sendall(b"GET / HTTP/1.1\r\nHost: api.ipify.org\r\nUser-Agent: VPSDesk/0.1\r\nConnection: close\r\n\r\n")
+            tls.sendall(f"GET / HTTP/1.1\r\nHost: {host}\r\nUser-Agent: VPSDesk/0.1\r\nConnection: close\r\n\r\n".encode("ascii"))
             resp = http.client.HTTPResponse(tls)
             resp.begin()
             if resp.status != 200:
@@ -1471,24 +1708,16 @@ def stdlib_egress_probe():
 
 
 def egress_probe():
-    if shutil.which("curl") is None:
-        return stdlib_egress_probe()
-    proc = run(
-        [
-            "curl",
-            "--noproxy",
-            "*",
-            "-4",
-            "-fsS",
-            "--connect-timeout",
-            "5",
-            "--max-time",
-            "12",
-            "https://api.ipify.org",
-        ],
-        timeout=20,
-    )
-    return str(ipaddress.IPv4Address(proc.stdout.strip()))
+    for host in ("api.ipify.org", "checkip.amazonaws.com"):
+        try:
+            if shutil.which("curl") is None:
+                return stdlib_egress_probe(host)
+            proc = run(["curl", "-q", "--noproxy", "*", "-4", "-fsS", "--connect-timeout", "5",
+                        "--max-time", "12", f"https://{host}/"], timeout=15)
+            return str(ipaddress.IPv4Address(proc.stdout.strip()))
+        except (RuntimeError, ValueError, OSError, subprocess.TimeoutExpired, http.client.HTTPException):
+            continue
+    raise RuntimeError("两个 IPv4 出口检测服务均不可用，请检查 VPS 的 DNS 和 HTTPS 连接。")
 
 
 def read_os_info():
@@ -1621,7 +1850,7 @@ def inspect():
     magpie_ready = magpie_container_running() and magpie_saved is not None
     magpie_mode = (magpie_saved or {}).get("mode", "") if magpie_ready else ""
     wg_saved = read_wireguard_config() if is_root() else None
-    wg_ready = wireguard_interface_running() and wg_saved is not None
+    wg_ready = bool(wg_saved) and wireguard_interface_running(wg_interface(wg_saved))
     wg_port = int((wg_saved or {}).get("listenPort") or WG_DEFAULT_PORT) if wg_ready else WG_DEFAULT_PORT
     mem_used, mem_total = read_memory_stats()
     disk = shutil.disk_usage("/")
@@ -1813,7 +2042,7 @@ def main():
         result(read_magpie_info(options.get("publicHost", "")))
         return
     if op == "wireguard_info":
-        result(read_wireguard_info(options.get("publicHost", "")))
+        result(read_wireguard_info(options.get("publicHost", ""), options.get("deviceId", ""), options.get("register", False)))
         return
     if op == "job_poll":
         result(poll_job(options.get("jobId", ""), options.get("offset", 0)))

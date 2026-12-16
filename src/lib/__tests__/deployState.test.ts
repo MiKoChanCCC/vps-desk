@@ -8,6 +8,8 @@ import {
   isSplitIngressEgress,
   isValidIpOrCidr,
   magpieModeLabel,
+  needsHotspotStop,
+  validateHotspotWifi,
   recommendedLocaleFromIntel,
   STEP_CATALOG,
 } from "../deployState";
@@ -132,5 +134,22 @@ describe("deployState", () => {
     expect(magpieModeLabel("tailscale")).toBe("Tailscale 私有组网");
     expect(magpieModeLabel("direct_ip")).toBe("公网 IP 直连（白名单）");
     expect(magpieModeLabel("ssh_tunnel")).toBe("本地 SSH 隧道");
+  });
+});
+
+describe("WireGuard hotspot cleanup", () => {
+  it("uses the UTF-8 byte limit for Wi-Fi names and checks WPA2 characters", () => {
+    expect(validateHotspotWifi("网".repeat(10) + "AB", "valid pass")).toBeNull();
+    expect(validateHotspotWifi("网".repeat(11), "valid pass")).toBeTruthy();
+    expect(validateHotspotWifi("WiFi", "invalid密码")).toBeTruthy();
+  });
+
+  it("keeps the stop action available for partially active sessions", () => {
+    const idle = { active: false, tunnelRunning: false, cleanupPending: false };
+    expect(needsHotspotStop(null)).toBe(false);
+    expect(needsHotspotStop(idle)).toBe(false);
+    expect(needsHotspotStop({ ...idle, active: true })).toBe(true);
+    expect(needsHotspotStop({ ...idle, tunnelRunning: true })).toBe(true);
+    expect(needsHotspotStop({ ...idle, cleanupPending: true })).toBe(true);
   });
 });

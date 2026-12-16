@@ -133,9 +133,11 @@ export interface WireGuardInfo {
 
 export interface HotspotStatus {
   active: boolean;
+  systemSharing: boolean;
   wireguardInstalled: boolean;
   tunnelRunning: boolean;
   hotspotRunning: boolean;
+  cleanupPending: boolean;
   ssid: string;
   passphrase: string;
   vpsEndpoint: string;
@@ -178,6 +180,13 @@ export interface MagpieInfo {
   tunnelPort: number;
   sshTunnelCommand: string;
 }
+
+export type RdpClipboardStatus =
+  | "windows"
+  | "windowsDefaultOff"
+  | "windowsPolicyOff"
+  | "macOs"
+  | "unknown";
 
 export type RdpResizeMode = "original" | "scale" | "dynamic";
 

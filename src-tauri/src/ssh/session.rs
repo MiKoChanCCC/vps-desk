@@ -411,8 +411,14 @@ impl SshSession {
     }
 
     pub async fn wireguard_info(&self) -> Result<WireGuardInfo, String> {
+        self.wireguard_info_for_device("", false).await
+    }
+
+    pub async fn wireguard_info_for_device(&self, device: &str, register: bool) -> Result<WireGuardInfo, String> {
         let val = self
-            .request_agent("wireguard_info", json!({ "publicHost": self.host }), false, 15)
+            .request_agent("wireguard_info", json!({
+                "publicHost": self.host, "deviceId": device, "register": register
+            }), false, 35)
             .await?;
         serde_json::from_value(val).map_err(|e| format!("读取 WireGuard 配置信息失败：{e}"))
     }

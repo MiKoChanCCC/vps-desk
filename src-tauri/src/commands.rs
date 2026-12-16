@@ -292,6 +292,7 @@ pub async fn start_deploy_step(
             json!({
                 "listenPort": cfg.listen_port,
                 "publicHost": session.host,
+                "deviceId": crate::wireguard::device_id(&state.data_dir)?,
             })
         }
         other => return Err(format!("不支持的部署步骤：{other}")),
@@ -532,7 +533,8 @@ pub async fn save_wireguard_config(
 #[tauri::command]
 pub async fn get_wireguard_info(state: State<'_, AppState>) -> Result<WireGuardInfo, String> {
     let (session, _) = current_session(&state).await?;
-    session.wireguard_info().await
+    let device = crate::wireguard::device_id(&state.data_dir)?;
+    session.wireguard_info_for_device(&device, false).await
 }
 
 #[tauri::command]
@@ -559,10 +561,20 @@ pub async fn start_wireguard_hotspot(
         }
         None => load_full_wireguard_config(&state),
     };
-    let (session, egress) = current_session(&state).await?;
-    let wg_info = session.wireguard_info().await?;
+    let (session, _) = current_session(&state).await?;
+    let device = crate::wireguard::device_id(&state.data_dir)?;
+    let egress = session.egress_probe().await?;
+    let wg_info = session.wireguard_info_for_device(&device, true).await?;
     if !wg_info.running {
         return Err("VPS 上的 WireGuard 服务未在运行，请先完成步骤 7 配置。".into());
+    }
+    if wg_info.client_config.is_empty() {
+        return Err("未能取得本机独立的 WireGuard 配置。".into());
+    }
+    if let Some(conn) = state.active.lock().await.as_mut().filter(|c| Arc::ptr_eq(&c.session, &session)) {
+        conn.observed_egress_ip = egress.clone();
+    } else {
+        return Err("服务器连接已切换，请重新启动热点。".into());
     }
     let data_dir = state.data_dir.clone();
     tokio::task::spawn_blocking(move || {

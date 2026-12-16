@@ -3,13 +3,31 @@ use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 #[cfg(target_os = "windows")]
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Mutex;
 
 pub const MACOS_WINDOWS_APP_STORE_URL: &str =
     "https://apps.apple.com/app/windows-app/id1295203466";
 
 #[cfg(target_os = "windows")]
-static RDP_LAUNCH_GEN: AtomicU64 = AtomicU64::new(0);
+static RDP_LAUNCH_GEN: Mutex<u64> = Mutex::new(0);
+
+#[cfg(target_os = "windows")]
+fn inject_credential(username: &str, password: &str) -> Option<u64> {
+    let mut generation = RDP_LAUNCH_GEN.lock().unwrap();
+    if password.is_empty() || !win_cred::write_session_rdp_credential(username, password) {
+        return None;
+    }
+    *generation += 1;
+    Some(*generation)
+}
+
+#[cfg(target_os = "windows")]
+fn cleanup_generation(my_gen: u64) {
+    let generation = RDP_LAUNCH_GEN.lock().unwrap();
+    if should_cleanup_for_generation(my_gen, *generation) {
+        win_cred::delete_session_rdp_credential();
+    }
+}
 
 pub fn should_cleanup_for_generation(my_gen: u64, current_gen: u64) -> bool {
     my_gen == current_gen
@@ -160,6 +178,8 @@ mod win_cred {
 pub fn cleanup_windows_rdp_credential() {
     #[cfg(target_os = "windows")]
     {
+        let mut generation = RDP_LAUNCH_GEN.lock().unwrap();
+        *generation += 1;
         win_cred::delete_session_rdp_credential();
     }
 }
@@ -174,7 +194,7 @@ fn mstsc_command(
     let mut command = std::process::Command::new("mstsc.exe");
     // File launches require separate resource consent. Only the file supports
     // smart sizing, dynamic resolution and a username for manual sign-in.
-    if prefs.resize_mode != RdpResizeMode::Original || !password_injected {
+    if prefs.resize_mode != RdpResizeMode::Original {
         command.arg(rdp_file()?);
     } else {
         command.arg(format!("/v:{local_address}"));
@@ -185,7 +205,17 @@ fn mstsc_command(
             command.arg(format!("/h:{}", prefs.height));
         }
     }
+    if !password_injected {
+        command.arg("/prompt");
+    }
     Ok(command)
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn macos_rdp_command(app_path: &str, file: &Path) -> std::process::Command {
+    let mut command = std::process::Command::new("/usr/bin/open");
+    command.arg("-a").arg(app_path).arg(file);
+    command
 }
 
 pub fn launch_remote_desktop(
@@ -207,32 +237,28 @@ pub fn launch_remote_desktop(
 
     #[cfg(target_os = "windows")]
     {
-        let my_gen = RDP_LAUNCH_GEN.fetch_add(1, Ordering::SeqCst) + 1;
-        let injected = !creds.password.is_empty()
-            && win_cred::write_session_rdp_credential(username, &creds.password);
-        let mut child = mstsc_command(&local_address, prefs, injected, rdp_file)
+        let generation = inject_credential(username, &creds.password);
+        let mut child = mstsc_command(&local_address, prefs, generation.is_some(), rdp_file)
             .and_then(|mut command| {
                 command
                     .spawn()
                     .map_err(|e| format!("无法启动 Windows 远程桌面客户端 (mstsc.exe)：{e}"))
             })
             .inspect_err(|_| {
-                if injected && should_cleanup_for_generation(my_gen, RDP_LAUNCH_GEN.load(Ordering::SeqCst)) {
-                    cleanup_windows_rdp_credential();
+                if let Some(id) = generation {
+                    cleanup_generation(id);
                 }
             })?;
-        if injected {
+        if let Some(id) = generation {
             std::thread::spawn(move || {
                 let _ = child.wait();
-                if should_cleanup_for_generation(my_gen, RDP_LAUNCH_GEN.load(Ordering::SeqCst)) {
-                    cleanup_windows_rdp_credential();
-                }
+                cleanup_generation(id);
             });
         }
         Ok(RdpLaunchOutcome::Launched {
             local_address,
             username: creds.username.clone(),
-            password_injected: injected,
+            password_injected: generation.is_some(),
         })
     }
 
@@ -243,10 +269,7 @@ pub fn launch_remote_desktop(
             "/Applications/Microsoft Remote Desktop.app",
         ];
         if let Some(app_path) = candidates.iter().find(|p| Path::new(p).exists()) {
-            let status = std::process::Command::new("/usr/bin/open")
-                .arg("-a")
-                .arg(app_path)
-                .arg(&rdp_path)
+            let status = macos_rdp_command(app_path, &rdp_path)
                 .status()
                 .map_err(|e| format!("无法唤起远程桌面应用：{e}"))?;
             if !status.success() {
@@ -301,18 +324,54 @@ mod tests {
     }
 
     #[test]
-    fn mstsc_keeps_file_settings_for_resize_modes_and_manual_sign_in() {
-        for (mode, injected) in [
-            (RdpResizeMode::Dynamic, true),
-            (RdpResizeMode::Scale, true),
-            (RdpResizeMode::Original, false),
-        ] {
-            let prefs = RdpPreferences { resize_mode: mode, ..Default::default() };
-            let command = mstsc_command("127.0.0.1:24567", &prefs, injected, || {
-                Ok(PathBuf::from("test session.rdp"))
+    fn manual_sign_in_keeps_direct_windowed_and_fullscreen_launches() {
+        for fullscreen in [false, true] {
+            let prefs = RdpPreferences { fullscreen, ..Default::default() };
+            let command = mstsc_command("127.0.0.1:24567", &prefs, false, || {
+                panic!("manual sign-in must not trigger a file launch")
             })
             .unwrap();
-            assert_eq!(command.get_args().collect::<Vec<_>>(), ["test session.rdp"]);
+            let mut args = vec!["/v:127.0.0.1:24567"];
+            if fullscreen {
+                args.push("/f");
+            } else {
+                args.extend(["/w:1280", "/h:800"]);
+            }
+            args.push("/prompt");
+            assert_eq!(command.get_args().collect::<Vec<_>>(), args);
+        }
+    }
+
+    #[test]
+    fn mstsc_preserves_resize_settings_and_prompts_only_for_manual_login() {
+        for resize_mode in [RdpResizeMode::Dynamic, RdpResizeMode::Scale] {
+            let prefs = RdpPreferences { resize_mode, ..Default::default() };
+            for injected in [true, false] {
+                let command = mstsc_command("127.0.0.1:24567", &prefs, injected, || {
+                    Ok(PathBuf::from("test session.rdp"))
+                })
+                .unwrap();
+                let mut args = vec!["test session.rdp"];
+                if !injected {
+                    args.push("/prompt");
+                }
+                assert_eq!(command.get_args().collect::<Vec<_>>(), args);
+            }
+        }
+    }
+
+    #[test]
+    fn macos_opens_a_clipboard_enabled_file_in_each_mode() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = "/Applications/Windows App.app";
+        for resize_mode in [RdpResizeMode::Original, RdpResizeMode::Scale, RdpResizeMode::Dynamic] {
+            let prefs = RdpPreferences { resize_mode, ..Default::default() };
+            let content = render_rdp_file(24567, "work", &prefs).unwrap();
+            let path = write_rdp_file(dir.path(), "test", &content).unwrap();
+            let command = macos_rdp_command(app, &path);
+            assert_eq!(command.get_program(), "/usr/bin/open");
+            assert_eq!(command.get_args().collect::<Vec<_>>(), ["-a", app, path.to_str().unwrap()]);
+            assert!(fs::read_to_string(path).unwrap().contains("redirectclipboard:i:1\r\n"));
         }
     }
 

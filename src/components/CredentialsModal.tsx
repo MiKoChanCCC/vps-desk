@@ -4,10 +4,11 @@ import type { RdpLaunchOutcome, WorkAccountInfo } from "../types/api";
 interface CredentialsModalProps {
   account: WorkAccountInfo | null;
   rdpNotice: RdpLaunchOutcome | null;
+  clipboardHint: string | null;
   onClose: () => void;
 }
 
-export function CredentialsModal({ account, rdpNotice, onClose }: CredentialsModalProps) {
+export function CredentialsModal({ account, rdpNotice, clipboardHint, onClose }: CredentialsModalProps) {
   const [copied, setCopied] = useState<string | null>(null);
 
   async function copyText(key: string, value: string) {
@@ -39,6 +40,7 @@ export function CredentialsModal({ account, rdpNotice, onClose }: CredentialsMod
             {rdpNotice.passwordInjected
               ? "Windows 已自动填入临时凭据（关闭桌面窗口后自动清理）。"
               : "如客户端提示输入密码，可点击下方一键复制。"}
+            {clipboardHint && <div>{clipboardHint}</div>}
           </div>
         )}
 

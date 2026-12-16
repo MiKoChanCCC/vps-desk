@@ -361,7 +361,7 @@ impl WireGuardConfig {
         self.validate_server()?;
         let ssid = self.ssid.trim();
         if ssid.is_empty() || ssid.len() > 32 || ssid.chars().any(|c| c.is_control()) {
-            return Err("热点 Wi-Fi 名称（SSID）须为 1–32 个有效字符。".into());
+            return Err("热点 Wi-Fi 名称（SSID）须为 1–32 个有效 UTF-8 字节。".into());
         }
         if self.passphrase.len() < 8
             || self.passphrase.len() > 63
@@ -403,9 +403,13 @@ pub struct WireGuardInfo {
 #[serde(rename_all = "camelCase")]
 pub struct HotspotStatus {
     pub active: bool,
+    #[serde(default)]
+    pub system_sharing: bool,
     pub wireguard_installed: bool,
     pub tunnel_running: bool,
     pub hotspot_running: bool,
+    #[serde(default)]
+    pub cleanup_pending: bool,
     pub ssid: String,
     pub passphrase: String,
     pub vps_endpoint: String,

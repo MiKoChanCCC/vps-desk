@@ -30,6 +30,36 @@ fn wg_dir(data_dir: &Path) -> PathBuf {
     data_dir.join("wireguard")
 }
 
+pub(crate) fn device_id(data_dir: &Path) -> Result<String, String> {
+    // A roaming Windows profile can be used on several physical computers.
+    #[cfg(windows)]
+    let local = std::env::var_os("APPDATA").zip(std::env::var_os("LOCALAPPDATA"))
+        .filter(|(roaming, _)| data_dir.parent() == Some(Path::new(roaming)))
+        .and_then(|(_, local)| data_dir.file_name().map(|name| PathBuf::from(local).join(name)));
+    #[cfg(windows)]
+    let data_dir = local.as_deref().unwrap_or(data_dir);
+    let dir = wg_dir(data_dir);
+    let path = dir.join("device-id");
+    if !path.exists() {
+        fs::create_dir_all(&dir).map_err(|e| format!("创建设备目录失败：{e}"))?;
+        let id = uuid::Uuid::new_v4().simple().to_string();
+        let temp = dir.join(format!("{id}.tmp"));
+        fs::write(&temp, id).map_err(|e| format!("写入设备标识失败：{e}"))?;
+        // Publish a complete ID once, even if two app instances start concurrently.
+        let published = fs::hard_link(&temp, &path);
+        let _ = fs::remove_file(temp);
+        if let Err(e) = published {
+            if e.kind() != std::io::ErrorKind::AlreadyExists {
+                return Err(format!("保存设备标识失败：{e}"));
+            }
+        }
+    }
+    let raw = fs::read_to_string(path).map_err(|e| format!("读取设备标识失败：{e}"))?;
+    uuid::Uuid::parse_str(raw.trim())
+        .map(|id| id.simple().to_string())
+        .map_err(|_| "WireGuard 设备标识损坏，请恢复原文件。".into())
+}
+
 fn active_meta_path(data_dir: &Path) -> PathBuf {
     wg_dir(data_dir).join("active_meta.json")
 }
@@ -188,13 +218,23 @@ mod platform {
             return false;
         }
         let text = String::from_utf8_lossy(&out.stdout);
-        text.contains("RUNNING")
+        text.lines().any(|line| {
+            line.split_once(':')
+                .and_then(|(_, value)| value.split_whitespace().next()) == Some("4")
+        })
     }
 
     pub fn is_hotspot_running() -> bool {
         let script = r#"
 try {
-  $p = [Windows.Networking.Connectivity.NetworkInformation,Windows.Networking.Connectivity,ContentType=WindowsRuntime]::GetInternetConnectionProfile()
+  $net = [Windows.Networking.Connectivity.NetworkInformation,Windows.Networking.Connectivity,ContentType=WindowsRuntime]
+  $wg = Get-NetAdapter -Name 'vps-desk-wg' -ErrorAction SilentlyContinue
+  if ($wg) {
+    $p = $net::GetConnectionProfiles() | Where-Object {
+      $_.NetworkAdapter.NetworkAdapterId -eq [guid]$wg.InterfaceGuid
+    } | Select-Object -First 1
+  }
+  if (!$p) { $p = $net::GetInternetConnectionProfile() }
   if (-not $p) {
     $p = [Windows.Networking.Connectivity.NetworkInformation,Windows.Networking.Connectivity,ContentType=WindowsRuntime]::GetConnectionProfiles() |
       Where-Object { $_.GetNetworkConnectivityLevel().ToString() -ne 'None' } |
@@ -260,8 +300,9 @@ try {
                 "    exit $LASTEXITCODE ",
                 "  }} else {{ ",
                 "    $argList = @('-NoProfile','-ExecutionPolicy','Bypass','-File','\"{script}\"','\"{input}\"'); ",
-                "    $p = Start-Process -FilePath '{ps}' -Verb RunAs -Wait -PassThru -WindowStyle Hidden -ArgumentList $argList; ",
-                "    exit $p.ExitCode ",
+                "    $p = Start-Process -FilePath '{ps}' -Verb RunAs -PassThru -WindowStyle Hidden -ArgumentList $argList; ",
+                // Wait for the helper only. Start-Process -Wait includes its session watchdog.
+                "    $p.WaitForExit(); exit $p.ExitCode ",
                 "  }} ",
                 "}} catch {{ ",
                 "  $ex = $_.Exception; ",
@@ -308,500 +349,34 @@ try {
             .map_err(|e| format!("解析热点执行结果失败：{e}"))
     }
 
-    pub(super) const START_PS1: &str = r#"
-param([string]$InputPath)
-$ErrorActionPreference = 'Stop'
-[Console]::OutputEncoding = [System.Text.Encoding]::UTF8
-$utf8NoBom = New-Object System.Text.UTF8Encoding($false)
-$inputObj = [System.IO.File]::ReadAllText($InputPath, [System.Text.Encoding]::UTF8) | ConvertFrom-Json
-Remove-Item -LiteralPath $InputPath -Force -ErrorAction SilentlyContinue
-$ResultPath = $inputObj.resultPath
-$LogPath = $inputObj.logPath
-$WgExe = $inputObj.wireguardExe
-$ConfPath = $inputObj.confPath
-$TunnelName = $inputObj.tunnelName
-$EndpointIp = $inputObj.endpointIp
-$Ssid = $inputObj.ssid
-$Passphrase = $inputObj.passphrase
-$WgServiceName = "WireGuardTunnel`$$TunnelName"
-$script:TraceLines = New-Object System.Collections.Generic.List[string]
+    pub(super) const HOTSPOT_PS1: &str = include_str!("hotspot.ps1");
 
-function Add-Trace($msg) {
-    $line = "$(Get-Date -Format 'HH:mm:ss.fff') $msg"
-    $script:TraceLines.Add($line) | Out-Null
-    if ($LogPath) {
-        try { [System.IO.File]::WriteAllLines($LogPath, $script:TraceLines.ToArray(), $utf8NoBom) } catch {}
-    }
-}
-
-function Remove-EndpointBypassRoute($epIp) {
-    if (-not $epIp) { return }
-    try {
-        Remove-NetRoute -DestinationPrefix "$epIp/32" -Confirm:$false -ErrorAction SilentlyContinue | Out-Null
-    } catch {}
-}
-
-function Add-EndpointBypassRoute($epIp) {
-    if (-not $epIp) { return }
-    Remove-EndpointBypassRoute $epIp
-    $routes = Get-NetRoute -DestinationPrefix '0.0.0.0/0' -ErrorAction SilentlyContinue |
-        Where-Object {
-            $_.InterfaceAlias -ne $TunnelName -and
-            $_.NextHop -and $_.NextHop -ne '0.0.0.0' -and
-            $_.NextHop -notlike '198.18.*' -and
-            $_.InterfaceAlias -notlike '*Tailscale*' -and
-            $_.InterfaceAlias -notlike '*WireGuard*' -and
-            $_.InterfaceAlias -notlike '*ZeroTier*'
-        } | Sort-Object { $_.RouteMetric + $_.InterfaceMetric }
-    $phys = $null
-    foreach ($r in @($routes)) {
-        $ad = Get-NetAdapter -InterfaceIndex $r.InterfaceIndex -ErrorAction SilentlyContinue
-        if ($ad -and $ad.Status -eq 'Up' -and $ad.InterfaceDescription -notlike '*Meta*' -and $ad.InterfaceDescription -notlike '*Wintun*' -and $ad.InterfaceDescription -notlike '*TAP-*' -and $ad.InterfaceDescription -notlike '*Tunnel*') {
-            $phys = $r
-            break
-        }
-    }
-    if (-not $phys) {
-        $phys = @($routes) | Select-Object -First 1
-    }
-    if ($phys) {
-        Add-Trace "Adding endpoint bypass route $epIp/32 -> $($phys.NextHop) via $($phys.InterfaceAlias) (ifIndex=$($phys.InterfaceIndex))"
-        try {
-            New-NetRoute -DestinationPrefix "$epIp/32" -InterfaceIndex $phys.InterfaceIndex -NextHop $phys.NextHop -RouteMetric 1 -PolicyStore ActiveStore -ErrorAction Stop | Out-Null
-            Add-Trace "Endpoint bypass route added via New-NetRoute"
-        } catch {
-            Add-Trace "New-NetRoute failed ($($_.Exception.Message)), falling back to route.exe"
-            $rRes = Invoke-Native 'route.exe' @('ADD', $epIp, 'MASK', '255.255.255.255', $phys.NextHop, 'METRIC', '1', 'IF', "$($phys.InterfaceIndex)")
-            Add-Trace "route.exe ADD exit=$($rRes.code) out=$($rRes.output)"
-        }
-    } else {
-        Add-Trace "Warning: no physical default route found for endpoint bypass ($epIp)"
-    }
-}
-
-function Write-Result($obj) {
-    $json = $obj | ConvertTo-Json -Compress
-    [System.IO.File]::WriteAllText($ResultPath, $json, $utf8NoBom)
-}
-
-function Disable-Ipv6IfEnabled($adapterName) {
-    try {
-        $b = Get-NetAdapterBinding -Name $adapterName -ComponentID ms_tcpip6 -ErrorAction SilentlyContinue
-        if ($b -and $b.Enabled) {
-            Disable-NetAdapterBinding -Name $adapterName -ComponentID ms_tcpip6 -ErrorAction SilentlyContinue | Out-Null
-            Start-Sleep -Milliseconds 500
-        }
-    } catch {}
-}
-
-function Clear-AllIcsState {
-    try {
-        $m = New-Object -ComObject HNetCfg.HNetShare
-        foreach ($c in @($m.EnumEveryConnection)) {
-            try {
-                $cfg = $m.INetSharingConfigurationForINetConnection.Invoke($c)
-                if ($cfg.SharingEnabled) { $cfg.DisableSharing() }
-            } catch {}
-        }
-    } catch {}
-    try {
-        $wmiProps = Get-WmiObject -Namespace 'root\Microsoft\HomeNet' -Class 'HNet_ConnectionProperties' -ErrorAction SilentlyContinue
-        foreach ($p in @($wmiProps)) {
-            if ($p.IsIcsPublic -or $p.IsIcsPrivate) {
-                $p.IsIcsPublic = $false
-                $p.IsIcsPrivate = $false
-                $p.Put() | Out-Null
-            }
-        }
-    } catch {}
-}
-
-function Find-ShareConnections($pubGuid, $pubName, $privGuid, $privName) {
-    for ($attempt = 0; $attempt -lt 16; $attempt++) {
-        $mgr = New-Object -ComObject HNetCfg.HNetShare
-        $pubConn = $null
-        $privConn = $null
-        foreach ($c in @($mgr.EnumEveryConnection)) {
-            try {
-                $props = $mgr.NetConnectionProps.Invoke($c)
-                if (($pubGuid -and $props.Guid -ieq $pubGuid) -or (-not $pubConn -and $props.Name -eq $pubName)) {
-                    $pubConn = $c
-                } elseif (($privGuid -and $props.Guid -ieq $privGuid) -or (-not $privConn -and $props.Name -eq $privName)) {
-                    $privConn = $c
-                }
-            } catch {}
-        }
-        if ($pubConn -and $privConn) {
-            return @{ mgr = $mgr; pub = $pubConn; priv = $privConn }
-        }
-        Start-Sleep -Milliseconds 500
-    }
-    return $null
-}
-
-function Bind-IcsPair($pubGuid, $pubName, $privGuid, $privName, [bool]$privateFirst) {
-    $found = Find-ShareConnections $pubGuid $pubName $privGuid $privName
-    if (-not $found) {
-        throw "未在网络连接共享列表中同时找到 WireGuard 网卡 ($pubName) 与移动热点网卡 ($privName)。"
-    }
-    $mgr = $found.mgr
-    $pubCfg = $mgr.INetSharingConfigurationForINetConnection.Invoke($found.pub)
-    $privCfg = $mgr.INetSharingConfigurationForINetConnection.Invoke($found.priv)
-    if ($privateFirst) {
-        Add-Trace "EnableSharing(1) on Private ($privName)"
-        $privCfg.EnableSharing(1)
-        Start-Sleep -Milliseconds 300
-        Add-Trace "EnableSharing(0) on Public ($pubName)"
-        $pubCfg.EnableSharing(0)
-    } else {
-        Add-Trace "EnableSharing(0) on Public ($pubName)"
-        $pubCfg.EnableSharing(0)
-        Start-Sleep -Milliseconds 300
-        Add-Trace "EnableSharing(1) on Private ($privName)"
-        $privCfg.EnableSharing(1)
-    }
-}
-
-function Invoke-Native($ExePath, [string[]]$ArgList) {
-    $prev = $ErrorActionPreference
-    $ErrorActionPreference = 'Continue'
-    try {
-        $global:LASTEXITCODE = 0
-        $out = (& $ExePath @ArgList 2>&1 | Out-String).Trim()
-        return @{ code = $LASTEXITCODE; output = $out }
-    } finally {
-        $ErrorActionPreference = $prev
-    }
-}
-
-function Uninstall-WgTunnelIfPresent {
-    $svc = Get-Service -Name $WgServiceName -ErrorAction SilentlyContinue
-    if ($svc) {
-        $null = Invoke-Native $WgExe @('/uninstalltunnelservice', $TunnelName)
-        Start-Sleep -Milliseconds 600
-    }
-}
-
-Add-Type -AssemblyName System.Runtime.WindowsRuntime
-$asTaskGeneric = ([System.WindowsRuntimeSystemExtensions].GetMethods() | Where-Object {
-    $_.Name -eq 'AsTask' -and $_.GetParameters().Count -eq 1 -and $_.GetParameters()[0].ParameterType.Name -eq 'IAsyncOperation`1'
-})[0]
-$asTaskAction = ([System.WindowsRuntimeSystemExtensions].GetMethods() | Where-Object {
-    $_.Name -eq 'AsTask' -and $_.GetParameters().Count -eq 1 -and $_.GetParameters()[0].ParameterType.Name -eq 'IAsyncAction'
-})[0]
-
-function Await-WinRT($WinRtTask, $ResultType) {
-    $asTask = $asTaskGeneric.MakeGenericMethod($ResultType)
-    $netTask = $asTask.Invoke($null, @($WinRtTask))
-    $netTask.Wait(-1) | Out-Null
-    return $netTask.Result
-}
-
-function Await-WinRTAction($WinRtAction) {
-    $netTask = $asTaskAction.Invoke($null, @($WinRtAction))
-    $netTask.Wait(-1) | Out-Null
-}
-
-function Get-TetheringManager {
-    $profile = [Windows.Networking.Connectivity.NetworkInformation,Windows.Networking.Connectivity,ContentType=WindowsRuntime]::GetInternetConnectionProfile()
-    if (-not $profile) {
-        $profile = [Windows.Networking.Connectivity.NetworkInformation,Windows.Networking.Connectivity,ContentType=WindowsRuntime]::GetConnectionProfiles() |
-            Where-Object { $_.GetNetworkConnectivityLevel().ToString() -ne 'None' } |
-            Select-Object -First 1
-    }
-    if (-not $profile) { throw "未检测到可用的本机互联网连接，无法开启移动热点。" }
-    return [Windows.Networking.NetworkOperators.NetworkOperatorTetheringManager,Windows.Networking.NetworkOperators,ContentType=WindowsRuntime]::CreateFromConnectionProfile($profile)
-}
-
-function Find-ConnectionProfileByGuid($adapterGuid) {
-    $norm = ([string]$adapterGuid).Trim('{}').ToLowerInvariant()
-    $profiles = [Windows.Networking.Connectivity.NetworkInformation,Windows.Networking.Connectivity,ContentType=WindowsRuntime]::GetConnectionProfiles()
-    foreach ($p in $profiles) {
-        try {
-            $aid = ([string]$p.NetworkAdapter.NetworkAdapterId).Trim('{}').ToLowerInvariant()
-            if ($aid -eq $norm) {
-                return $p
-            }
-        } catch {}
-    }
-    return $null
-}
-
-$script:TetheringMgr = $null
-function Rollback-All {
-    try {
-        $m = New-Object -ComObject HNetCfg.HNetShare
-        foreach ($c in @($m.EnumEveryConnection)) {
-            $cfg = $m.INetSharingConfigurationForINetConnection.Invoke($c)
-            if ($cfg.SharingEnabled) { $cfg.DisableSharing() }
-        }
-    } catch {}
-    try {
-        Uninstall-WgTunnelIfPresent
-    } catch {}
-    Remove-EndpointBypassRoute $EndpointIp
-    try {
-        $tm = if ($script:TetheringMgr) { $script:TetheringMgr } else { Get-TetheringManager }
-        if ($tm -and $tm.TetheringOperationalState -eq 'On') {
-            $null = Await-WinRT ($tm.StopTetheringAsync()) ([Windows.Networking.NetworkOperators.NetworkOperatorTetheringOperationResult])
-        }
-    } catch {}
-}
-
-try {
-    Add-Trace "Start hotspot flow (tunnel=$TunnelName)"
-    # Stop any stale hotspot / WireGuard tunnel cleanly before starting fresh
-    try {
-        $oldTm = Get-TetheringManager
-        if ($oldTm -and $oldTm.TetheringOperationalState -eq 'On') {
-            Add-Trace "Stopping existing Mobile Hotspot"
-            $null = Await-WinRT ($oldTm.StopTetheringAsync()) ([Windows.Networking.NetworkOperators.NetworkOperatorTetheringOperationResult])
-            Start-Sleep -Milliseconds 700
-        }
-    } catch {}
-    Uninstall-WgTunnelIfPresent
-
-    # Add /32 physical bypass route for VPS Endpoint IP BEFORE starting WireGuard,
-    # otherwise AllowedIPs=0.0.0.0/1,128.0.0.0/1 routes WireGuard UDP handshake back into itself (routing loop)!
-    Add-EndpointBypassRoute $EndpointIp
-
-    # 1. Start WireGuard tunnel service FIRST so Windows registers its ConnectionProfile
-    Add-Trace "Installing WireGuard tunnel service"
-    $installRes = Invoke-Native $WgExe @('/installtunnelservice', $ConfPath)
-    if ($installRes.code -ne 0) {
-        $detail = if ($installRes.output) { "：$($installRes.output)" } else { "" }
-        throw "WireGuard 隧道服务安装失败（退出码 $($installRes.code)）$detail"
+    pub fn client_status(data_dir: &Path) -> Option<String> {
+        let dir = wg_dir(data_dir);
+        let raw = fs::read(dir.join("hotspot_state.json")).ok()?;
+        let state: serde_json::Value = serde_json::from_slice(&raw).ok()?;
+        let id = uuid::Uuid::parse_str(state["id"].as_str()?).ok()?;
+        fs::read_to_string(dir.join(format!("{}.clients", id.simple()))).ok()
     }
 
-    $wgAdapter = $null
-    for ($i = 0; $i -lt 30; $i++) {
-        $wgAdapter = Get-NetAdapter -Name $TunnelName -ErrorAction SilentlyContinue
-        if ($wgAdapter -and $wgAdapter.Status -eq 'Up') { break }
-        Start-Sleep -Milliseconds 500
+    fn run_hotspot(dir: &Path, mut request: serde_json::Value) -> Result<HelperResult, String> {
+        fs::create_dir_all(dir).map_err(|e| format!("创建 WireGuard 目录失败：{e}"))?;
+        let id = uuid::Uuid::new_v4().simple().to_string();
+        let script = dir.join(format!("{id}.ps1"));
+        let input = dir.join(format!("{id}.json"));
+        let result = dir.join(format!("{id}.result.json"));
+        request["resultPath"] = json!(&result);
+        let run = || {
+            write_ps1_utf8_bom(&script, HOTSPOT_PS1)?;
+            crate::store::atomic_write_json(&input, request.to_string().as_bytes())?;
+            run_elevated_powershell(&script, &input, &result)
+        };
+        let response = run();
+        for path in [&input, &script, &result] {
+            let _ = fs::remove_file(path);
+        }
+        response
     }
-    if (-not $wgAdapter -or $wgAdapter.Status -ne 'Up') {
-        throw "WireGuard 虚拟网卡 ($TunnelName) 未能在 15 秒内就绪，请检查 VPS 安全组是否已放行对应 UDP 端口。"
-    }
-    Add-Trace "WireGuard adapter ready: $($wgAdapter.Name) $($wgAdapter.InterfaceGuid)"
-
-    # Verify real WireGuard UDP handshake BEFORE spinning up hotspot; if no handshake within 6s,
-    # roll back immediately so the host PC is never left without internet access.
-    $wgCli = Join-Path (Split-Path -Parent $WgExe) 'wg.exe'
-    $handshakeOk = $false
-    if (Test-Path -LiteralPath $wgCli) {
-        Add-Trace "Probing WireGuard UDP handshake (up to 6s)"
-        for ($i = 0; $i -lt 12; $i++) {
-            $hsRes = Invoke-Native $wgCli @('show', $TunnelName, 'latest-handshakes')
-            if ($hsRes.code -eq 0 -and $hsRes.output -match '\s([1-9][0-9]*)\s*$') {
-                $handshakeOk = $true
-                Add-Trace "WireGuard handshake succeeded: $($hsRes.output)"
-                break
-            }
-            Start-Sleep -Milliseconds 500
-        }
-        if (-not $handshakeOk) {
-            $txRes = Invoke-Native $wgCli @('show', $TunnelName, 'transfer')
-            Add-Trace "WireGuard handshake timed out. transfer=$($txRes.output)"
-            throw "未收到 VPS 的 WireGuard UDP 握手响应，已自动回滚以恢复本机网络。请检查：1）VPS 云厂商外部防火墙/安全组是否已放行对应 UDP 端口；2）国内宽带跨境可能阻断原生 WireGuard UDP 51820，可在「热点设置」尝试更换高位端口（如 45000）并重新应用，或先关闭本机代理软件的 TUN 模式后重试。"
-        }
-    }
-
-    # Wait briefly for WireGuard ConnectionProfile to appear in WinRT NetworkInformation
-    $wgProfile = $null
-    for ($i = 0; $i -lt 16; $i++) {
-        $candidate = Find-ConnectionProfileByGuid $wgAdapter.InterfaceGuid
-        if ($candidate) {
-            $wgProfile = $candidate
-            $lvl = $candidate.GetNetworkConnectivityLevel().ToString()
-            Add-Trace "Found WireGuard WinRT profile: $($candidate.ProfileName) (Level=$lvl)"
-            if ($lvl -eq 'InternetAccess') { break }
-        }
-        Start-Sleep -Milliseconds 500
-    }
-
-    $tm = $null
-    $usedNativeWgHotspot = $false
-    if ($wgProfile) {
-        try {
-            Add-Trace "Path A: Creating Mobile Hotspot directly from WireGuard WinRT profile ($($wgProfile.ProfileName))"
-            $tm = [Windows.Networking.NetworkOperators.NetworkOperatorTetheringManager,Windows.Networking.NetworkOperators,ContentType=WindowsRuntime]::CreateFromConnectionProfile($wgProfile)
-            $script:TetheringMgr = $tm
-            $apCfg = $tm.GetCurrentAccessPointConfiguration()
-            if ($Ssid) { $apCfg.Ssid = $Ssid }
-            if ($Passphrase) { $apCfg.Passphrase = $Passphrase }
-            Await-WinRTAction ($tm.ConfigureAccessPointAsync($apCfg))
-            $startRes = Await-WinRT ($tm.StartTetheringAsync()) ([Windows.Networking.NetworkOperators.NetworkOperatorTetheringOperationResult])
-            Add-Trace "Path A StartTetheringAsync result: $($startRes.Status) $($startRes.AdditionalErrorMessage)"
-            if ($startRes.Status.ToString() -eq 'Success') {
-                $usedNativeWgHotspot = $true
-            }
-        } catch {
-            Add-Trace "Path A failed: $($_.Exception.Message)"
-        }
-    } else {
-        Add-Trace "WireGuard WinRT profile not registered within timeout; falling back to Path B (ICS)"
-    }
-
-    $hotspotAdapter = $null
-    if ($usedNativeWgHotspot) {
-        for ($i = 0; $i -lt 24; $i++) {
-            $hotspotAdapter = Get-NetAdapter | Where-Object {
-                ($_.InterfaceDescription -like '*Wi-Fi Direct Virtual Adapter*' -or $_.InterfaceDescription -like '*Hosted Network*') -and $_.Status -eq 'Up'
-            } | Select-Object -First 1
-            if ($hotspotAdapter) { break }
-            Start-Sleep -Milliseconds 500
-        }
-        if ($hotspotAdapter) {
-            Add-Trace "Path A hotspot adapter ready: $($hotspotAdapter.Name) $($hotspotAdapter.InterfaceGuid)"
-            Disable-Ipv6IfEnabled $hotspotAdapter.Name
-        }
-    } else {
-        # Path B fallback: start Mobile Hotspot from physical internet profile, then bind ICS
-        Add-Trace "Path B: Starting Mobile Hotspot from default internet profile"
-        $tm = Get-TetheringManager
-        $script:TetheringMgr = $tm
-        if ($tm.TetheringOperationalState -eq 'On') {
-            $null = Await-WinRT ($tm.StopTetheringAsync()) ([Windows.Networking.NetworkOperators.NetworkOperatorTetheringOperationResult])
-            Start-Sleep -Milliseconds 800
-        }
-        $apCfg = $tm.GetCurrentAccessPointConfiguration()
-        if ($Ssid) { $apCfg.Ssid = $Ssid }
-        if ($Passphrase) { $apCfg.Passphrase = $Passphrase }
-        Await-WinRTAction ($tm.ConfigureAccessPointAsync($apCfg))
-
-        $startRes = Await-WinRT ($tm.StartTetheringAsync()) ([Windows.Networking.NetworkOperators.NetworkOperatorTetheringOperationResult])
-        if ($startRes.Status.ToString() -ne 'Success') {
-            throw "Windows 移动热点启动失败（$($startRes.Status)）：$($startRes.AdditionalErrorMessage)。请确认本机 Wi-Fi 已打开且无线网卡支持移动热点。"
-        }
-
-        for ($i = 0; $i -lt 24; $i++) {
-            $hotspotAdapter = Get-NetAdapter | Where-Object {
-                ($_.InterfaceDescription -like '*Wi-Fi Direct Virtual Adapter*' -or $_.InterfaceDescription -like '*Hosted Network*') -and $_.Status -eq 'Up'
-            } | Select-Object -First 1
-            if ($hotspotAdapter) { break }
-            Start-Sleep -Milliseconds 500
-        }
-        if (-not $hotspotAdapter) {
-            throw "移动热点已开启，但未找到激活的 Wi-Fi Direct 虚拟网卡。"
-        }
-        Add-Trace "Path B hotspot adapter ready: $($hotspotAdapter.Name) $($hotspotAdapter.InterfaceGuid)"
-        Disable-Ipv6IfEnabled $hotspotAdapter.Name
-
-        Add-Trace "Path B: Binding Windows ICS"
-        Set-Service -Name SharedAccess -StartupType Automatic -ErrorAction SilentlyContinue
-        Start-Service -Name SharedAccess -ErrorAction SilentlyContinue
-        Start-Sleep -Milliseconds 600
-        Clear-AllIcsState
-        Start-Sleep -Milliseconds 600
-
-        $icsBound = $false
-        $icsErrors = New-Object System.Collections.Generic.List[string]
-        try {
-            Bind-IcsPair $wgAdapter.InterfaceGuid $wgAdapter.Name $hotspotAdapter.InterfaceGuid $hotspotAdapter.Name $true
-            $icsBound = $true
-        } catch {
-            $icsErrors.Add("Private->Public: $($_.Exception.Message)") | Out-Null
-            Add-Trace "Path B attempt 1 failed: $($_.Exception.Message)"
-        }
-        if (-not $icsBound) {
-            Clear-AllIcsState
-            Start-Sleep -Milliseconds 600
-            try {
-                Bind-IcsPair $wgAdapter.InterfaceGuid $wgAdapter.Name $hotspotAdapter.InterfaceGuid $hotspotAdapter.Name $false
-                $icsBound = $true
-            } catch {
-                $icsErrors.Add("Public->Private: $($_.Exception.Message)") | Out-Null
-                Add-Trace "Path B attempt 2 failed: $($_.Exception.Message)"
-            }
-        }
-        if (-not $icsBound) {
-            $joined = $icsErrors -join ' | '
-            throw "Windows 网络共享（ICS）绑定失败：$joined。若本机开启了 Clash/Mihomo TUN，请先关闭代理 TUN 模式后重试。"
-        }
-        Add-Trace "Path B ICS bound successfully"
-    }
-
-    $finalCfg = $tm.GetCurrentAccessPointConfiguration()
-    $modeDesc = if ($usedNativeWgHotspot) { "Windows 移动热点直连 WireGuard 网卡" } else { "Windows ICS 网络共享" }
-    $statusNote = "WireGuard 握手成功，已通过 $modeDesc 将热点流量绑定至 VPS 出口。"
-    Add-Trace "SUCCESS: mode=$modeDesc handshakeOk=$handshakeOk ssid=$($finalCfg.Ssid)"
-    Write-Result @{
-        ok = $true
-        ssid = $finalCfg.Ssid
-        note = $statusNote
-    }
-} catch {
-    $msg = $_.Exception.Message
-    Add-Trace "FAILED: $msg"
-    Rollback-All
-    Write-Result @{ ok = $false; error = $msg }
-}
-"#;
-
-    pub(super) const STOP_PS1: &str = r#"
-param([string]$InputPath)
-$ErrorActionPreference = 'Continue'
-$utf8NoBom = New-Object System.Text.UTF8Encoding($false)
-$inputObj = [System.IO.File]::ReadAllText($InputPath, [System.Text.Encoding]::UTF8) | ConvertFrom-Json
-Remove-Item -LiteralPath $InputPath -Force -ErrorAction SilentlyContinue
-$ResultPath = $inputObj.resultPath
-$WgExe = $inputObj.wireguardExe
-$TunnelName = $inputObj.tunnelName
-$EndpointIp = $inputObj.endpointIp
-
-function Write-Result($obj) {
-    $json = $obj | ConvertTo-Json -Compress
-    [System.IO.File]::WriteAllText($ResultPath, $json, $utf8NoBom)
-}
-
-Add-Type -AssemblyName System.Runtime.WindowsRuntime
-$asTaskGeneric = ([System.WindowsRuntimeSystemExtensions].GetMethods() | Where-Object {
-    $_.Name -eq 'AsTask' -and $_.GetParameters().Count -eq 1 -and $_.GetParameters()[0].ParameterType.Name -eq 'IAsyncOperation`1'
-})[0]
-function Await-WinRT($WinRtTask, $ResultType) {
-    $asTask = $asTaskGeneric.MakeGenericMethod($ResultType)
-    $netTask = $asTask.Invoke($null, @($WinRtTask))
-    $netTask.Wait(-1) | Out-Null
-    return $netTask.Result
-}
-
-try {
-    try {
-        $mgr = New-Object -ComObject HNetCfg.HNetShare
-        foreach ($c in @($mgr.EnumEveryConnection)) {
-            $cfg = $mgr.INetSharingConfigurationForINetConnection.Invoke($c)
-            if ($cfg.SharingEnabled) { $cfg.DisableSharing() }
-        }
-    } catch {}
-
-    $svcName = "WireGuardTunnel`$$TunnelName"
-    if ($WgExe -and (Test-Path -LiteralPath $WgExe) -and (Get-Service -Name $svcName -ErrorAction SilentlyContinue)) {
-        & $WgExe /uninstalltunnelservice $TunnelName 2>&1 | Out-Null
-        Start-Sleep -Milliseconds 500
-    }
-    if ($EndpointIp) {
-        Remove-NetRoute -DestinationPrefix "$EndpointIp/32" -Confirm:$false -ErrorAction SilentlyContinue | Out-Null
-    }
-
-    try {
-        $profile = [Windows.Networking.Connectivity.NetworkInformation,Windows.Networking.Connectivity,ContentType=WindowsRuntime]::GetInternetConnectionProfile()
-        if (-not $profile) {
-            $profile = [Windows.Networking.Connectivity.NetworkInformation,Windows.Networking.Connectivity,ContentType=WindowsRuntime]::GetConnectionProfiles() |
-                Where-Object { $_.GetNetworkConnectivityLevel().ToString() -ne 'None' } |
-                Select-Object -First 1
-        }
-        if ($profile) {
-            $tm = [Windows.Networking.NetworkOperators.NetworkOperatorTetheringManager,Windows.Networking.NetworkOperators,ContentType=WindowsRuntime]::CreateFromConnectionProfile($profile)
-            if ($tm.TetheringOperationalState -eq 'On') {
-                $null = Await-WinRT ($tm.StopTetheringAsync()) ([Windows.Networking.NetworkOperators.NetworkOperatorTetheringOperationResult])
-            }
-        }
-    } catch {}
-    Write-Result @{ ok = $true; note = "已关闭移动热点与 WireGuard 隧道。" }
-} catch {
-    Write-Result @{ ok = $false; error = $_.Exception.Message }
-}
-"#;
 
     pub fn start(
         data_dir: &Path,
@@ -810,41 +385,21 @@ try {
         vps_egress_ip: &str,
     ) -> Result<HotspotStatus, String> {
         let wg_exe = ensure_wireguard_installed(data_dir)?;
-
-        let dir = wg_dir(data_dir);
-        fs::create_dir_all(&dir).map_err(|e| format!("创建 WireGuard 目录失败：{e}"))?;
-        let conf_path = dir.join(format!("{WG_TUNNEL_NAME}.conf"));
-        fs::write(&conf_path, &wg_info.client_config)
-            .map_err(|e| format!("写入 WireGuard 配置文件失败：{e}"))?;
-
-        let script_path = dir.join("start_hotspot.ps1");
-        let input_path = dir.join("start_input.json");
-        let result_path = dir.join("start_result.json");
-        let log_path = dir.join("last_start.log");
-        write_ps1_utf8_bom(&script_path, START_PS1)
-            .map_err(|e| format!("写入热点启动脚本失败：{e}"))?;
-        let endpoint_ip = extract_endpoint_ipv4(&wg_info.endpoint).unwrap_or_default();
-        let payload = json!({
-            "wireguardExe": wg_exe.to_string_lossy(),
-            "confPath": conf_path.to_string_lossy(),
-            "tunnelName": WG_TUNNEL_NAME,
-            "endpointIp": endpoint_ip,
+        let egress = vps_egress_ip.parse::<std::net::Ipv4Addr>()
+            .map_err(|_| "请先刷新 VPS 出口 IPv4 地址。")?;
+        let res = run_hotspot(&wg_dir(data_dir), json!({
+            "action": "start",
+            "wireguardExe": wg_exe,
+            "clientConfig": wg_info.client_config,
+            "endpointHost": wg_info.endpoint_host,
+            "endpoint": wg_info.endpoint,
+            "listenPort": wg_info.listen_port,
+            "egress": egress.to_string(),
             "ssid": cfg.ssid.trim(),
             "passphrase": cfg.passphrase,
-            "resultPath": result_path.to_string_lossy(),
-            "logPath": log_path.to_string_lossy(),
-        });
-        fs::write(&input_path, payload.to_string())
-            .map_err(|e| format!("写入热点启动参数失败：{e}"))?;
-
-        let res = run_elevated_powershell(&script_path, &input_path, &result_path)?;
+        }))?;
         if !res.ok {
-            let _ = fs::remove_file(&conf_path);
-            return Err(if res.error.is_empty() {
-                "启动 WireGuard 热点失败。".into()
-            } else {
-                res.error
-            });
+            return Err(res.error);
         }
 
         let final_ssid = if res.ssid.is_empty() {
@@ -868,6 +423,8 @@ try {
         );
         Ok(HotspotStatus {
             active: true,
+            system_sharing: false,
+            cleanup_pending: false,
             wireguard_installed: true,
             tunnel_running: true,
             hotspot_running: true,
@@ -881,33 +438,22 @@ try {
 
     pub fn stop(data_dir: &Path, cfg: &WireGuardConfig) -> Result<HotspotStatus, String> {
         let wg_exe = find_wireguard_exe();
-        let dir = wg_dir(data_dir);
-        fs::create_dir_all(&dir).map_err(|e| format!("创建 WireGuard 目录失败：{e}"))?;
-        let script_path = dir.join("stop_hotspot.ps1");
-        let input_path = dir.join("stop_input.json");
-        let result_path = dir.join("stop_result.json");
-        write_ps1_utf8_bom(&script_path, STOP_PS1)
-            .map_err(|e| format!("写入热点关闭脚本失败：{e}"))?;
-        let saved_endpoint_ip = read_active_meta(data_dir)
-            .and_then(|m| extract_endpoint_ipv4(&m.vps_endpoint))
-            .unwrap_or_default();
-        let payload = json!({
-            "wireguardExe": wg_exe.as_ref().map(|p| p.to_string_lossy().to_string()).unwrap_or_default(),
-            "tunnelName": WG_TUNNEL_NAME,
-            "endpointIp": saved_endpoint_ip,
-            "resultPath": result_path.to_string_lossy(),
-        });
-        fs::write(&input_path, payload.to_string())
-            .map_err(|e| format!("写入热点关闭参数失败：{e}"))?;
-
-        let res = run_elevated_powershell(&script_path, &input_path, &result_path)?;
-        let _ = fs::remove_file(dir.join(format!("{WG_TUNNEL_NAME}.conf")));
-        clear_active_meta(data_dir);
-        if !res.ok && !res.error.is_empty() {
+        let meta = read_active_meta(data_dir);
+        let endpoint = meta.as_ref().and_then(|m| extract_endpoint_ipv4(&m.vps_endpoint));
+        let res = run_hotspot(&wg_dir(data_dir), json!({
+            "action": "stop",
+            "wireguardExe": wg_exe,
+            "endpointIp": endpoint,
+            "ssid": meta.map(|m| m.ssid),
+        }))?;
+        if !res.ok {
             return Err(res.error);
         }
+        clear_active_meta(data_dir);
         Ok(HotspotStatus {
             active: false,
+            system_sharing: false,
+            cleanup_pending: false,
             wireguard_installed: wg_exe.is_some(),
             tunnel_running: false,
             hotspot_running: false,
@@ -960,39 +506,43 @@ mod platform {
         Err("未检测到 wireguard-tools（且未能通过 Homebrew 自动安装）。请在终端运行 brew install wireguard-tools 后重试。".into())
     }
 
+    const SESSION: &str = "/var/run/vps-desk-wg";
+    const SCRIPT: &str = include_str!("hotspot-macos.sh");
+
     pub fn is_tunnel_running() -> bool {
-        let Ok(out) = Command::new("ifconfig").output() else {
+        let Ok(name) = fs::read_to_string(Path::new(SESSION).join("utun")) else {
             return false;
         };
-        String::from_utf8_lossy(&out.stdout).contains("10.66.66.2")
+        let name = name.trim();
+        name.starts_with("utun") && Command::new("/sbin/ifconfig").arg(name)
+            .output().is_ok_and(|r| r.status.success())
+    }
+
+    pub fn has_session() -> bool {
+        Path::new(SESSION).is_dir()
+    }
+
+    fn sharing_bridge() -> Option<String> {
+        let out = Command::new("/sbin/ifconfig").arg("-a").output().ok()?;
+        super::mac_sharing_bridge(&String::from_utf8_lossy(&out.stdout))
     }
 
     pub fn is_hotspot_running() -> bool {
-        let Ok(out) = Command::new("ifconfig").arg("bridge100").output() else {
-            return false;
-        };
-        out.status.success() && String::from_utf8_lossy(&out.stdout).contains("status: active")
+        sharing_bridge().is_some()
     }
 
-    fn run_osascript_admin(shell_cmd: &str) -> Result<String, String> {
-        let escaped = shell_cmd.replace('\\', "\\\\").replace('"', "\\\"");
+    fn run_admin(quick: &Path, args: &[&str]) -> Result<(), String> {
+        let quote = crate::ssh::session::shell_quote;
+        let cmd = format!("/bin/sh -c {} vps-desk {} {}", quote(SCRIPT), quote(&quick.to_string_lossy()),
+            args.iter().map(|s| quote(s)).collect::<Vec<_>>().join(" "));
+        let escaped = cmd.replace('\\', "\\\\").replace('"', "\\\"").replace('\n', "\\n");
         let script = format!("do shell script \"{escaped}\" with administrator privileges");
-        let out = Command::new("osascript")
-            .args(["-e", &script])
-            .output()
+        let out = Command::new("/usr/bin/osascript").args(["-e", &script]).output()
             .map_err(|e| format!("调用 macOS 管理员授权失败：{e}"))?;
         if !out.status.success() {
-            let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
-            if err.contains("-128") || err.to_lowercase().contains("user canceled") {
-                return Err("已取消 macOS 管理员权限授权。".into());
-            }
-            return Err(if err.is_empty() {
-                "管理员授权已取消或执行失败。".into()
-            } else {
-                err
-            });
+            return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
         }
-        Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
+        Ok(())
     }
 
     pub fn start(
@@ -1001,151 +551,78 @@ mod platform {
         cfg: &WireGuardConfig,
         vps_egress_ip: &str,
     ) -> Result<HotspotStatus, String> {
-        let wg_quick = ensure_wireguard_installed(data_dir)?;
-        let dir = wg_dir(data_dir);
-        fs::create_dir_all(&dir).map_err(|e| format!("创建 WireGuard 目录失败：{e}"))?;
-        // Stage config at a space-free path with 0600 permissions because macOS app_data_dir
-        // contains "Application Support" which wg-quick may mishandle.
-        let staged_conf = PathBuf::from(format!("/tmp/{WG_TUNNEL_NAME}.conf"));
-        let staged_pf = PathBuf::from(format!("/tmp/{WG_TUNNEL_NAME}-pf.conf"));
-        {
-            use std::io::Write;
-            use std::os::unix::fs::OpenOptionsExt;
-            let mut f = fs::OpenOptions::new()
-                .write(true)
-                .create(true)
-                .truncate(true)
-                .mode(0o600)
-                .open(&staged_conf)
-                .map_err(|e| format!("写入 WireGuard 配置文件失败：{e}"))?;
-            f.write_all(wg_info.client_config.as_bytes())
-                .map_err(|e| format!("写入 WireGuard 配置文件失败：{e}"))?;
+        use std::net::{Ipv4Addr, SocketAddr, ToSocketAddrs};
+        use std::os::unix::fs::OpenOptionsExt;
+        use std::io::Write;
+
+        let bridge = sharing_bridge().ok_or("请先在系统设置中开启 Wi-Fi 互联网共享，确认只使用一个共享网桥。")?;
+        let quick = ensure_wireguard_installed(data_dir)?;
+        let client = wg_info.client_address.trim_end_matches("/32").parse::<Ipv4Addr>()
+            .map_err(|_| "无效的隧道地址。")?;
+        let expected = vps_egress_ip.parse::<Ipv4Addr>().map_err(|_| "VPS 出口 IPv4 无效。")?;
+        let endpoint = (wg_info.endpoint_host.as_str(), wg_info.listen_port).to_socket_addrs()
+            .map_err(|_| "无法解析 WireGuard 入口。")?
+            .find_map(|addr| match addr {
+                SocketAddr::V4(v4) if !matches!(v4.ip().octets(), [198, 18 | 19, _, _]) => Some(*v4.ip()),
+                _ => None,
+            }).ok_or("请使用真实的 IPv4 入口地址。")?;
+        let line = format!("Endpoint = {}", wg_info.endpoint);
+        if !wg_info.client_config.lines().any(|l| l == line) {
+            return Err("WireGuard 入口与配置不匹配。".into());
         }
-
-        let endpoint_ip = extract_endpoint_ipv4(&wg_info.endpoint).unwrap_or_default();
-        let route_add = if endpoint_ip.is_empty() {
-            String::new()
-        } else {
-            format!(
-                "GW=$(route -n get default 2>/dev/null | awk '/gateway:/{{print $2; exit}}'); \
-                 if [ -n \"$GW\" ]; then route -n delete -host '{endpoint_ip}' >/dev/null 2>&1 || true; route -n add -host '{endpoint_ip}' \"$GW\" >/dev/null 2>&1 || true; fi; "
-            )
-        };
-        let route_del_fail = if endpoint_ip.is_empty() {
-            String::new()
-        } else {
-            format!("route -n delete -host '{endpoint_ip}' >/dev/null 2>&1 || true; ")
-        };
-        let cmd = format!(
-            "export PATH=/opt/homebrew/bin:/usr/local/bin:/usr/sbin:/sbin:/usr/bin:/bin; \
-             chmod 600 '{conf}'; \
-             '{wg}' down '{conf}' >/dev/null 2>&1 || true; \
-             {route_add}\
-             '{wg}' up '{conf}'; \
-             UTUN=$(ifconfig | awk '/^utun[0-9]+:/{{i=$1; sub(\":\",\"\",i)}} /inet 10\\.66\\.66\\.2 /{{print i; exit}}'); \
-             HS_OK=0; \
-             if [ -n \"$UTUN\" ] && command -v wg >/dev/null 2>&1; then \
-               for _i in 1 2 3 4 5 6 7 8 9 10 11 12; do \
-                 if wg show \"$UTUN\" latest-handshakes 2>/dev/null | grep -Eq '[[:space:]][1-9][0-9]*$'; then HS_OK=1; break; fi; \
-                 sleep 0.5; \
-               done; \
-               if [ \"$HS_OK\" -ne 1 ]; then \
-                 '{wg}' down '{conf}' >/dev/null 2>&1 || true; \
-                 {route_del_fail}\
-                 echo 'HANDSHAKE_TIMEOUT' >&2; exit 2; \
-               fi; \
-             fi; \
-             sysctl -w net.inet.ip.forwarding=1 >/dev/null; \
-             if [ -n \"$UTUN\" ]; then \
-               BRIDGE_NET='192.168.2.0/24'; \
-               if ifconfig bridge100 >/dev/null 2>&1; then BRIDGE_NET='bridge100:network'; fi; \
-               printf 'nat on %s inet from %s to any -> (%s)\\npass all\\n' \"$UTUN\" \"$BRIDGE_NET\" \"$UTUN\" > '{pf}'; \
-               pfctl -f '{pf}' >/dev/null 2>&1 || true; \
-               pfctl -e >/dev/null 2>&1 || true; \
-             fi",
-            wg = wg_quick.to_string_lossy(),
-            conf = staged_conf.to_string_lossy(),
-            pf = staged_pf.to_string_lossy(),
-            route_add = route_add,
-            route_del_fail = route_del_fail,
-        );
-        run_osascript_admin(&cmd).map_err(|err| {
-            if err.contains("HANDSHAKE_TIMEOUT") {
-                "未收到 VPS 的 WireGuard UDP 握手响应，已自动回滚以恢复本机网络。请确认云厂商安全组已放行对应 UDP 端口，或更换高位 UDP 端口（如 45000）后重试。".to_string()
-            } else {
-                err
-            }
-        })?;
-
-        let hotspot_on = is_hotspot_running();
-        let note: String = if hotspot_on {
-            "macOS WireGuard 隧道与 pf NAT 已就绪，bridge100 互联网共享流量正通过 VPS 出口转发。".into()
-        } else {
-            "WireGuard 隧道与 pf NAT 已就绪。请在 macOS「系统设置 → 通用 → 共享 → 互联网共享」中打开 Wi-Fi 共享（建议 Mac 通过有线网口/USB 上网）以广播热点。".into()
-        };
-        write_active_meta(
-            data_dir,
-            &ActiveMeta {
-                ssid: cfg.ssid.clone(),
-                vps_endpoint: wg_info.endpoint.clone(),
-                vps_egress_ip: vps_egress_ip.to_string(),
-                platform_note: note.clone(),
-            },
-        );
-        Ok(HotspotStatus {
-            active: true,
-            wireguard_installed: true,
-            tunnel_running: true,
-            hotspot_running: hotspot_on,
-            ssid: cfg.ssid.clone(),
-            passphrase: cfg.passphrase.clone(),
-            vps_endpoint: wg_info.endpoint.clone(),
-            vps_egress_ip: vps_egress_ip.to_string(),
-            platform_note: note,
-        })
+        let config = wg_info.client_config.replace(&line, &format!("Endpoint = {endpoint}:{}", wg_info.listen_port));
+        let stage = std::env::temp_dir().join(format!("{}.conf", uuid::Uuid::new_v4().simple()));
+        let mut file = fs::OpenOptions::new().write(true).create_new(true).mode(0o600)
+            .open(&stage).map_err(|e| format!("无法创建临时配置：{e}"))?;
+        let result = file.write_all(config.as_bytes()).map_err(|e| e.to_string()).and_then(|_| {
+            run_admin(&quick, &["start", &stage.to_string_lossy(), &endpoint.to_string(),
+                &client.to_string(), &expected.to_string(), &bridge])
+        });
+        let _ = fs::remove_file(stage);
+        result?;
+        let note = format!("已验证隧道出口 {expected} 和 {bridge} 的 NAT 规则。请使用系统共享中的 Wi-Fi 名称和密码，并在手机上验证出口。");
+        write_active_meta(data_dir, &ActiveMeta {
+            ssid: "macOS 互联网共享".into(), vps_endpoint: wg_info.endpoint.clone(),
+            vps_egress_ip: expected.to_string(), platform_note: note.clone(),
+        });
+        let status = super::get_status(data_dir, cfg);
+        if !status.active {
+            stop(data_dir, cfg)?;
+            return Err("共享或隧道已中断，已清理本次配置。".into());
+        }
+        Ok(status)
     }
 
     pub fn stop(data_dir: &Path, cfg: &WireGuardConfig) -> Result<HotspotStatus, String> {
-        let wg_quick = find_wg_quick();
-        let staged_conf = PathBuf::from(format!("/tmp/{WG_TUNNEL_NAME}.conf"));
-        let staged_pf = PathBuf::from(format!("/tmp/{WG_TUNNEL_NAME}-pf.conf"));
-        let saved_endpoint_ip = read_active_meta(data_dir)
-            .and_then(|m| extract_endpoint_ipv4(&m.vps_endpoint))
-            .unwrap_or_default();
-        let route_del = if saved_endpoint_ip.is_empty() {
-            String::new()
-        } else {
-            format!("route -n delete -host '{saved_endpoint_ip}' >/dev/null 2>&1 || true; ")
-        };
-        if let Some(ref wg) = wg_quick {
-            let cmd = format!(
-                "export PATH=/opt/homebrew/bin:/usr/local/bin:/usr/sbin:/sbin:/usr/bin:/bin; \
-                 '{wg}' down '{conf}' >/dev/null 2>&1 || true; \
-                 {route_del}\
-                 pfctl -f /etc/pf.conf >/dev/null 2>&1 || true; \
-                 rm -f '{pf}'",
-                wg = wg.to_string_lossy(),
-                conf = staged_conf.to_string_lossy(),
-                pf = staged_pf.to_string_lossy(),
-                route_del = route_del,
-            );
-            let _ = run_osascript_admin(&cmd);
+        if has_session() {
+            let quick = find_wg_quick().ok_or("请先恢复 wireguard-tools，以便关闭隧道。")?;
+            run_admin(&quick, &["stop"])?;
         }
-        let _ = fs::remove_file(&staged_conf);
-        let _ = fs::remove_file(&staged_pf);
+        if is_tunnel_running() || has_session() {
+            return Err("仍检测到同名隧道或旧版会话，请检查 WireGuard 状态。".into());
+        }
         clear_active_meta(data_dir);
-        Ok(HotspotStatus {
-            active: false,
-            wireguard_installed: wg_quick.is_some(),
-            tunnel_running: false,
-            hotspot_running: is_hotspot_running(),
-            ssid: cfg.ssid.clone(),
-            passphrase: cfg.passphrase.clone(),
-            vps_endpoint: String::new(),
-            vps_egress_ip: String::new(),
-            platform_note: "WireGuard 隧道与 NAT 转发已关闭。".into(),
-        })
+        let mut status = super::get_status(data_dir, cfg);
+        status.platform_note = "隧道已关闭。请在系统设置中关闭互联网共享。".into();
+        Ok(status)
     }
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn mac_sharing_bridge(all: &str) -> Option<String> {
+    let mut candidates = Vec::new();
+    for block in all.split("\nbridge").skip(1) {
+        let Some((index, _)) = block.split_once(':') else { continue };
+        let Ok(index) = index.parse::<u32>() else { continue };
+        let lines: Vec<_> = block.lines().skip(1)
+            .take_while(|line| line.starts_with(char::is_whitespace))
+            .map(str::trim).collect();
+        if lines.contains(&"status: active") && lines.iter().any(|l| l.starts_with("inet "))
+            && (index == 100 || lines.iter().any(|l| l.starts_with("member: ap"))) {
+            candidates.push(format!("bridge{index}"));
+        }
+    }
+    if candidates.len() == 1 { candidates.pop() } else { None }
 }
 
 #[cfg(not(any(target_os = "windows", target_os = "macos")))]
@@ -1175,6 +652,8 @@ mod platform {
     pub fn stop(_data_dir: &Path, cfg: &WireGuardConfig) -> Result<HotspotStatus, String> {
         Ok(HotspotStatus {
             active: false,
+            system_sharing: false,
+            cleanup_pending: false,
             wireguard_installed: false,
             tunnel_running: false,
             hotspot_running: false,
@@ -1192,15 +671,23 @@ pub fn get_status(data_dir: &Path, cfg: &WireGuardConfig) -> HotspotStatus {
     let tunnel = platform::is_tunnel_running();
     let hotspot = platform::is_hotspot_running();
     let meta = read_active_meta(data_dir);
+    #[cfg(windows)]
+    let cleanup_pending = (!tunnel || !hotspot) && wg_dir(data_dir).join("hotspot_state.json").is_file();
     #[cfg(target_os = "macos")]
-    let active = tunnel;
-    #[cfg(not(target_os = "macos"))]
+    let cleanup_pending = (!tunnel || !hotspot) && platform::has_session();
+    #[cfg(not(any(windows, target_os = "macos")))]
+    let cleanup_pending = false;
     let active = tunnel && hotspot;
+    let note = meta.as_ref().map(|m| m.platform_note.clone()).unwrap_or_default();
+    #[cfg(windows)]
+    let note = if active { platform::client_status(data_dir).unwrap_or(note) } else { note };
 
     HotspotStatus {
         active,
+        system_sharing: cfg!(target_os = "macos"),
         wireguard_installed: installed,
         tunnel_running: tunnel,
+        cleanup_pending,
         hotspot_running: hotspot,
         ssid: meta
             .as_ref()
@@ -1210,10 +697,7 @@ pub fn get_status(data_dir: &Path, cfg: &WireGuardConfig) -> HotspotStatus {
         passphrase: cfg.passphrase.clone(),
         vps_endpoint: meta.as_ref().map(|m| m.vps_endpoint.clone()).unwrap_or_default(),
         vps_egress_ip: meta.as_ref().map(|m| m.vps_egress_ip.clone()).unwrap_or_default(),
-        platform_note: meta
-            .as_ref()
-            .map(|m| m.platform_note.clone())
-            .unwrap_or_default(),
+        platform_note: if active { note } else { String::new() },
     }
 }
 
@@ -1240,6 +724,25 @@ mod tests {
     use super::*;
 
     #[test]
+    fn mac_bridge_must_be_active_unique_and_have_an_address() {
+        let active = "\nbridge101: flags\n\tmember: ap1\n\tinet 192.168.2.1\n\tstatus: active\n";
+        assert_eq!(mac_sharing_bridge(active).as_deref(), Some("bridge101"));
+        assert_eq!(mac_sharing_bridge(&active.replace("active", "inactive")), None);
+        assert_eq!(mac_sharing_bridge(&active.replace("inet ", "inet6 ")), None);
+        assert_eq!(mac_sharing_bridge(&format!("{active}{}", active.replace("101", "100"))), None);
+    }
+
+    #[test]
+    fn device_identity_survives_restart_and_distinguishes_installations() {
+        let first = tempfile::tempdir().unwrap();
+        let other = tempfile::tempdir().unwrap();
+        let id = device_id(first.path()).unwrap();
+        assert_eq!(id.len(), 32);
+        assert_eq!(id, device_id(first.path()).unwrap());
+        assert_ne!(id, device_id(other.path()).unwrap());
+    }
+
+    #[test]
     fn generated_default_passphrase_satisfies_wpa2_constraints() {
         let pass = generate_default_passphrase();
         let cfg = WireGuardConfig {
@@ -1263,26 +766,103 @@ mod tests {
 
     #[cfg(target_os = "windows")]
     #[test]
-    fn windows_hotspot_ps1_scripts_have_utf8_bom_and_parse_cleanly() {
+    fn windows_hotspot_script_parses_and_rejects_fake_dns_and_wrong_egress() {
         let tmp = tempfile::tempdir().unwrap();
-        for (name, script) in [("start.ps1", platform::START_PS1), ("stop.ps1", platform::STOP_PS1)] {
-            let path = tmp.path().join(name);
-            platform::write_ps1_utf8_bom(&path, script).unwrap();
-            let raw = fs::read(&path).unwrap();
-            assert_eq!(&raw[..3], &[0xEF, 0xBB, 0xBF], "{name} must start with UTF-8 BOM");
-            let cmd = format!(
-                "$e=$null;$t=$null;$null=[System.Management.Automation.Language.Parser]::ParseFile('{}',[ref]$t,[ref]$e); if ($e.Count -gt 0) {{ $e | ForEach-Object {{ [Console]::Error.WriteLine($_.Message) }}; exit 1 }}",
-                path.to_string_lossy().replace('\'', "''")
-            );
-            let out = std::process::Command::new("powershell.exe")
-                .args(["-NoProfile", "-NonInteractive", "-Command", &cmd])
-                .output()
-                .unwrap();
-            assert!(
-                out.status.success(),
-                "{name} failed PowerShell 5.1 parse: {}",
-                String::from_utf8_lossy(&out.stderr)
-            );
-        }
+        let path = tmp.path().join("hotspot.ps1");
+        platform::write_ps1_utf8_bom(&path, platform::HOTSPOT_PS1).unwrap();
+        let raw = fs::read(&path).unwrap();
+        assert_eq!(&raw[..3], &[0xEF, 0xBB, 0xBF]);
+        let cmd = r#"
+$ErrorActionPreference = 'Stop'
+. $env:VPS_DESK_TEST_SCRIPT
+foreach ($address in '198.18.0.1','198.19.255.255') {
+    if (!(Test-FakeAddress $address)) { throw 'fake DNS accepted' }
+}
+foreach ($address in '198.17.0.1','198.20.0.1','1.1.1.1') {
+    if (Test-FakeAddress $address) { throw 'false positive' }
+}
+$good = '192.0.2.1|10.66.66.2|203.0.113.5'
+if (!(Test-ProbeResult $good '192.0.2.1' @('10.66.66.2'))) { throw 'valid result rejected' }
+foreach ($bad in '','html','192.0.2.2|10.66.66.2|203.0.113.5',
+         '192.0.2.1|192.168.1.2|203.0.113.5','192.0.2.1|10.66.66.2|198.18.1.2') {
+    if (Test-ProbeResult $bad '192.0.2.1' @('10.66.66.2')) { throw 'invalid result accepted' }
+}
+$state = [pscustomobject]@{id='abc'; endpoint='192.0.2.1'; route=$null}
+function Get-DnsClientNrptRule {
+    [pscustomobject]@{DisplayName='VPS Desk abc'}
+    [pscustomobject]@{DisplayName='VPS Desk another'}
+    [pscustomobject]@{DisplayName='other'}
+}
+if (@(Get-OurRule).Count -ne 1 -or (Get-OurRule).DisplayName -ne 'VPS Desk abc') {throw 'unrelated DNS policy included'}
+function Get-NetRoute {
+    param($DestinationPrefix,$InterfaceIndex,$NextHop,$PolicyStore,$ErrorAction)
+    if ($DestinationPrefix -ne '192.0.2.1/32' -or $InterfaceIndex -ne 7 -or
+        $NextHop -ne '192.0.2.2' -or $PolicyStore -ne 'ActiveStore') {throw 'route scope lost'}
+    [pscustomobject]@{RouteMetric=1}
+    [pscustomobject]@{RouteMetric=100}
+}
+if (Get-OurRoute) {throw 'unowned route'}
+$state.route = @{index=7;hop='192.0.2.2'}
+if (@(Get-OurRoute).Count -ne 1 -or (Get-OurRoute).RouteMetric -ne 1) {throw 'wrong route'}
+function Get-Addresses($domain) {
+    if ($domain -ne 'vpn.example') { throw 'unexpected DNS lookup' }
+    '198.18.0.5','203.0.113.10','203.0.113.11'
+}
+foreach ($hostName in 'vpn.example','203.0.113.10') {
+    $request = [pscustomobject]@{
+        endpointHost=$hostName
+        endpoint="$($hostName):51200"
+        listenPort=51200
+        clientConfig="Endpoint = $($hostName):51200"
+    }
+    if ((Resolve-TunnelEndpoint $request) -ne '203.0.113.10' -or
+        $request.clientConfig -ne 'Endpoint = 203.0.113.10:51200') { throw 'peer and route differ' }
+}
+function Get-Addresses { '198.18.0.1' }
+$request.endpointHost = 'vpn.example'
+$rejected = $false
+try { Resolve-TunnelEndpoint $request } catch { $rejected = $true }
+if (!$rejected) { throw 'fake endpoint accepted' }
+function Get-NetUDPEndpoint($LocalPort) {
+    if ($LocalPort -ne 67) { throw 'wrong DHCP port' }
+    [pscustomobject]@{LocalAddress=$listener}
+}
+foreach ($listener in '0.0.0.0','192.168.137.1') {
+    if (!(Test-DhcpListener '192.168.137.1')) { throw 'DHCP listener missed' }
+}
+$listener='192.168.20.1'
+if (Test-DhcpListener '192.168.137.1') { throw 'unrelated DHCP listener accepted' }
+function Clear-DnsClientCache {}
+$state = [pscustomobject]@{id='old'; route=$null; started=$false; tunnel=$false}
+Restore-Hotspot
+Save-State
+Restore-Hotspot
+if (Test-Path -LiteralPath $StatePath) { throw 'stale session left behind' }
+function Get-NetAdapter {
+    [pscustomobject]@{Status='Up'; InterfaceType=71; Virtual=$true; InterfaceGuid='ap'; InterfaceDescription='Localized'}
+}
+if ((Get-HotspotAdapter).InterfaceGuid -ne 'ap') { throw 'virtual Wi-Fi missed' }
+$state = [pscustomobject]@{wgGuid='wg';apGuid='ap';fallbackGuid='lan'}
+function Find-ConnectionProfileByGuid {}
+function Get-TetheringManager { throw 'unexpected default profile' }
+$rejected=$false
+try { Get-SessionManager -Required } catch { $rejected=$_.Exception.Message -ne 'unexpected default profile' }
+if (!$rejected) { throw 'lost profile accepted' }
+function Get-ActiveShares { [pscustomobject]@{Id='lan';Kind=0} }
+$rejected=$false
+try { Test-ShareBinding } catch { $rejected=$true }
+if (!$rejected) { throw 'wrong sharing profile accepted' }
+function Get-ActiveShares {
+    [pscustomobject]@{Id='wg';Kind=0}
+    [pscustomobject]@{Id='ap';Kind=1}
+}
+Test-ShareBinding
+"#;
+        let out = std::process::Command::new("powershell.exe")
+            .env("VPS_DESK_TEST_SCRIPT", &path)
+            .args(["-NoProfile", "-NonInteractive", "-Command", cmd])
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
     }
 }

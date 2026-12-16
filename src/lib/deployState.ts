@@ -1,4 +1,4 @@
-import type { IpIntelligence, LocaleConfig, StepId } from "../types/api";
+import type { HotspotStatus, IpIntelligence, LocaleConfig, StepId } from "../types/api";
 
 export const STEP_ORDER: StepId[] = [
   "account",
@@ -205,4 +205,21 @@ export function isSplitIngressEgress(ingressIp: string, egressIp: string): boole
 export function formatGiB(bytes: number): string {
   if (!Number.isFinite(bytes) || bytes <= 0) return "0.0";
   return (bytes / 1024 ** 3).toFixed(1);
+}
+
+export function needsHotspotStop(
+  status: Pick<HotspotStatus, "active" | "tunnelRunning" | "cleanupPending"> | null,
+): boolean {
+  return Boolean(status && (status.active || status.tunnelRunning || status.cleanupPending));
+}
+
+export function validateHotspotWifi(ssid: string, passphrase: string): string | null {
+  const name = ssid.trim();
+  if (!name || new TextEncoder().encode(name).length > 32 || /\p{Cc}/u.test(name)) {
+    return "热点 Wi-Fi 名称（SSID）须为 1–32 个有效 UTF-8 字节。";
+  }
+  if (!/^[ -~]{8,63}$/.test(passphrase)) {
+    return "热点 Wi-Fi 密码须为 8–63 位可见 ASCII 字符（WPA2 要求）。";
+  }
+  return null;
 }

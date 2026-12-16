@@ -1,5 +1,6 @@
 import { useState } from "react";
-import type { RdpPreferences, RdpResizeMode } from "../types/api";
+import { rdpClipboardHint } from "../lib/rdpClipboard";
+import type { RdpClipboardStatus, RdpPreferences, RdpResizeMode } from "../types/api";
 
 const RESOLUTIONS = [
   { label: "1280 × 800（默认）", width: 1280, height: 800 },
@@ -10,15 +11,18 @@ const RESOLUTIONS = [
 
 interface RdpSettingsModalProps {
   initial: RdpPreferences;
+  clipboardStatus: RdpClipboardStatus | null;
   onSave: (prefs: RdpPreferences) => void;
   onClose: () => void;
 }
 
-export function RdpSettingsModal({ initial, onSave, onClose }: RdpSettingsModalProps) {
+export function RdpSettingsModal({ initial, clipboardStatus, onSave, onClose }: RdpSettingsModalProps) {
   const [width, setWidth] = useState(initial.width);
   const [height, setHeight] = useState(initial.height);
   const [resizeMode, setResizeMode] = useState<RdpResizeMode>(initial.resizeMode);
   const [fullscreen, setFullscreen] = useState(initial.fullscreen);
+
+  const clipboardHint = clipboardStatus && rdpClipboardHint(clipboardStatus, resizeMode);
 
   function handleSubmit(e: React.FormEvent) {
     e.preventDefault();
@@ -58,11 +62,7 @@ export function RdpSettingsModal({ initial, onSave, onClose }: RdpSettingsModalP
               <option value="dynamic">动态分辨率 · 随窗口变化</option>
             </select>
           </label>
-          {resizeMode !== "original" && navigator.platform.startsWith("Win") && (
-            <div className="inline-hint">
-              此模式通过 .rdp 文件连接。如需双向复制，请在远程桌面连接提示中勾选“剪贴板”。
-            </div>
-          )}
+          {clipboardHint && <div className="inline-hint">{clipboardHint}</div>}
           <label className="checkbox-row">
             <input
               type="checkbox"

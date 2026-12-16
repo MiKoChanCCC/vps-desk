@@ -17,6 +17,7 @@ import {
   recommendedLocaleFromIntel,
   STEP_CATALOG,
 } from "./lib/deployState";
+import { rdpClipboardHint } from "./lib/rdpClipboard";
 import { api } from "./lib/tauri";
 import type {
   AccountConfig,
@@ -26,6 +27,7 @@ import type {
   IpIntelligence,
   MagpieConfig,
   MagpieInfo,
+  RdpClipboardStatus,
   RdpLaunchOutcome,
   RdpPreferences,
   SavedProfileView,
@@ -88,6 +90,8 @@ export default function App() {
     fullscreen: false,
   });
   const [rdpLaunching, setRdpLaunching] = useState(false);
+  const [clipboardStatus, setClipboardStatus] = useState<RdpClipboardStatus | null>(null);
+  const clipboardHint = clipboardStatus && rdpClipboardHint(clipboardStatus, rdpPrefs.resizeMode);
   const [credModalAccount, setCredModalAccount] = useState<WorkAccountInfo | null>(null);
   const [rdpNotice, setRdpNotice] = useState<RdpLaunchOutcome | null>(null);
   const [showCredModal, setShowCredModal] = useState(false);
@@ -117,6 +121,43 @@ export default function App() {
       if (unlisten) unlisten();
     };
   }, []);
+
+  useEffect(() => {
+    if (!hotspotStatus?.active || hotspotBusy) return;
+    let cancelled = false;
+    let timer: number;
+    async function refreshHotspot() {
+      const current = await api.getHotspotStatus().catch(() => null);
+      if (cancelled) return;
+      if (current) setHotspotStatus(current);
+      if (current && !current.active) {
+        showNotice(current.cleanupPending ? "热点已中断，请点击关闭完成清理。" : "热点已停止，请检查网络和启动日志。");
+        return;
+      }
+      timer = window.setTimeout(refreshHotspot, 6000);
+    }
+    timer = window.setTimeout(refreshHotspot, 6000);
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+    };
+  }, [hotspotStatus?.active, hotspotBusy]);
+
+  useEffect(() => {
+    if (!server?.desktopReady) return;
+    let latest = 0;
+    async function refreshClipboardStatus() {
+      const request = ++latest;
+      const status = await api.getRdpClipboardStatus().catch(() => "unknown" as const);
+      if (request === latest) setClipboardStatus(status);
+    }
+    void refreshClipboardStatus();
+    window.addEventListener("focus", refreshClipboardStatus);
+    return () => {
+      latest++;
+      window.removeEventListener("focus", refreshClipboardStatus);
+    };
+  }, [server?.desktopReady]);
 
   async function refreshProfiles() {
     try {
@@ -446,9 +487,10 @@ export default function App() {
     try {
       const status = await api.startWireGuardHotspot(wireguardConfig);
       setHotspotStatus(status);
-      showNotice(`热点「${status.ssid}」已启动，移动设备流量正经由 VPS 出口转发。`);
+      showNotice(status.platformNote || "热点已启动。");
     } catch (err) {
       showNotice(String(err));
+      await api.getHotspotStatus().then(setHotspotStatus).catch(() => {});
     } finally {
       setHotspotBusy(false);
     }
@@ -459,9 +501,10 @@ export default function App() {
     try {
       const status = await api.stopWireGuardHotspot();
       setHotspotStatus(status);
-      showNotice("已关闭本机 WireGuard 热点。");
+      showNotice(status.platformNote || "已关闭本机 WireGuard 热点。");
     } catch (err) {
       showNotice(String(err));
+      await api.getHotspotStatus().then(setHotspotStatus).catch(() => {});
     } finally {
       setHotspotBusy(false);
     }
@@ -515,6 +558,7 @@ export default function App() {
         ipIntelLoading={ipIntelLoading}
         egressProbing={egressProbing}
         rdpLaunching={rdpLaunching}
+        clipboardHint={clipboardHint}
         onRefreshEgress={() => void handleRefreshEgress()}
         onOpenDesktop={() => void handleOpenDesktop()}
         onOpenRdpSettings={() => setShowRdpSettings(true)}
@@ -685,6 +729,7 @@ export default function App() {
       {showRdpSettings && (
         <RdpSettingsModal
           initial={rdpPrefs}
+          clipboardStatus={clipboardStatus}
           onSave={(prefs) => void handleSaveRdpPrefs(prefs)}
           onClose={() => setShowRdpSettings(false)}
         />
@@ -694,6 +739,7 @@ export default function App() {
         <CredentialsModal
           account={credModalAccount}
           rdpNotice={rdpNotice}
+          clipboardHint={clipboardHint}
           onClose={() => setShowCredModal(false)}
         />
       )}
