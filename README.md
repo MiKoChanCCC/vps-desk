@@ -17,6 +17,8 @@
   - 因为需要同时运行虚拟桌面和 Magpie（Docker）环境，不管使用哪家 VPS 都建议 **2 核 2G 内存起步（推荐 4G）**，首月不到 30 元。
 
 ![选择原生住宅家宽 IP](assets/vps-residential-ip.png)
+<img width="586" height="267" alt="image" src="https://github.com/user-attachments/assets/490bd936-baa2-4483-a550-1eed0888e163" />
+
 
 ---
 
