@@ -1,7 +1,3 @@
-# VPS Desk
-> 面向 **Windows 10/11** 与 **macOS 13+（Apple Silicon / Intel）** 的 Ubuntu VPS 一键环境配置与安全远程桌面客户端（基于 Tauri v2 + Rust + React）。
-
----
 
 
 ## 自用VPS
@@ -20,6 +16,10 @@
 <img width="586" height="267" alt="image" src="https://github.com/user-attachments/assets/490bd936-baa2-4483-a550-1eed0888e163" />
 <img width="405" height="58" alt="image" src="https://github.com/user-attachments/assets/c3259e5d-a990-4c84-bd67-b4d437d1cd90" />
 <img width="1418" height="289" alt="image" src="https://github.com/user-attachments/assets/9aaab743-c52c-4e4c-a192-4e42b833ad67" />
+
+---
+# VPS Desk
+> 面向 **Windows 10/11** 与 **macOS 13+（Apple Silicon / Intel）** 的 Ubuntu VPS 一键环境配置与安全远程桌面客户端（基于 Tauri v2 + Rust + React）。
 
 ---
 
