@@ -18,7 +18,8 @@
 ![选择原生住宅家宽 IP](assets/vps-residential-ip.png)
 <img width="586" height="267" alt="image" src="https://github.com/user-attachments/assets/490bd936-baa2-4483-a550-1eed0888e163" />
 <img width="405" height="58" alt="image" src="https://github.com/user-attachments/assets/c3259e5d-a990-4c84-bd67-b4d437d1cd90" />
-<img width="1418" height="289" alt="image" src="https://github.com/user-attachments/assets/9aaab743-c52c-4e4c-a192-4e42b833ad67" />
+<img width="1435" height="278" alt="image" src="https://github.com/user-attachments/assets/371cafd9-685c-4229-87c2-831007431033" />
+
 
 ---
 
