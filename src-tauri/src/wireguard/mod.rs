@@ -507,7 +507,7 @@ mod platform {
     }
 
     const SESSION: &str = "/var/run/vps-desk-wg";
-    const SCRIPT: &str = include_str!("hotspot-macos.sh");
+    pub(super) const SCRIPT: &str = include_str!("hotspot-macos.sh");
 
     pub fn is_tunnel_running() -> bool {
         let Ok(name) = fs::read_to_string(Path::new(SESSION).join("utun")) else {
@@ -762,6 +762,106 @@ mod tests {
         assert_eq!(extract_endpoint_ipv4("203.236.144.19").as_deref(), Some("203.236.144.19"));
         assert_eq!(extract_endpoint_ipv4("example.com:51820"), None);
         assert_eq!(extract_endpoint_ipv4(""), None);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_hotspot_script_checks_static_route_and_overrides_sharing_rtable() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("hotspot-macos.sh");
+        fs::write(&path, platform::SCRIPT).unwrap();
+        let syntax = std::process::Command::new("/bin/sh")
+            .args(["-n"])
+            .arg(&path)
+            .output()
+            .unwrap();
+        assert!(syntax.status.success(), "{}", String::from_utf8_lossy(&syntax.stderr));
+
+        let harness = r#"
+set -eu
+FUNCS=$(awk '/^is_static_host_route\(\)/,/^cleanup\(\)/' "$VPS_DESK_TEST_SCRIPT" | sed '$d')
+eval "$FUNCS"
+
+route() {
+    case "$3" in
+        cloned) printf '   route to: 203.0.113.10\n    gateway: 192.0.2.1\n  interface: en0\n      flags: <UP,GATEWAY,HOST,DONE,WASCLONED,IFSCOPE,IFREF,GLOBAL>\n' ;;
+        static) printf '   route to: 203.0.113.10\n    gateway: 192.0.2.1\n  interface: en0\n      flags: <UP,GATEWAY,HOST,DONE,STATIC>\n' ;;
+        subnet) printf '   route to: 203.0.113.10\n    gateway: 192.0.2.1\n  interface: en0\n      flags: <UP,GATEWAY,DONE,STATIC>\n' ;;
+        both)   printf '   route to: 203.0.113.10\n    gateway: 192.0.2.1\n  interface: en0\n      flags: <UP,GATEWAY,HOST,DONE,WASCLONED,STATIC>\n' ;;
+        fail)   return 1 ;;
+    esac
+}
+! is_static_host_route cloned
+is_static_host_route static
+is_static_host_route static 192.0.2.1
+! is_static_host_route static 198.51.100.1
+! is_static_host_route subnet
+! is_static_host_route both
+! is_static_host_route fail
+
+ifconfig() {
+    case "$1" in
+        bridge100) printf 'bridge100: flags=8a63 mtu 1500\n\tinet 192.168.2.1 netmask 0xffffff00 broadcast 192.168.2.255\n' ;;
+        bridge101) printf 'bridge101: flags=8a63 mtu 1500\n\tinet 10.20.30.5 netmask 0xfffffc00 broadcast 10.20.31.255\n' ;;
+        badmask)   printf 'badmask: flags=8a63 mtu 1500\n\tinet 10.20.30.5 netmask invalid broadcast 10.20.31.255\n' ;;
+        none)      printf 'none: flags=8a63 mtu 1500\n\tstatus: active\n' ;;
+    esac
+}
+[ "$(iface_ipv4_cidr bridge100)" = "192.168.2.0/24" ]
+[ "$(iface_ipv4_cidr bridge101)" = "10.20.28.0/22" ]
+! iface_ipv4_cidr badmask
+! iface_ipv4_cidr none
+
+TEST_WG_DIR=$(mktemp -d)
+trap 'rm -rf "$TEST_WG_DIR"' EXIT
+wg_mode=empty
+wg() {
+    case "$wg_mode" in
+        empty) printf '\n' ;;
+        other) printf 'utun4 utun5\n' ;;
+        live)  printf 'utun4 utun10\n' ;;
+        fail)  return 1 ;;
+    esac
+}
+printf 'utun10\n' > "$TEST_WG_DIR/vps-desk-wg.name"
+: > "$TEST_WG_DIR/utun10.sock"
+wg_mode=live
+! clear_stale_wg_name "$TEST_WG_DIR"
+[ -f "$TEST_WG_DIR/vps-desk-wg.name" ]
+wg_mode=fail
+! clear_stale_wg_name "$TEST_WG_DIR"
+[ -f "$TEST_WG_DIR/vps-desk-wg.name" ]
+wg_mode=other
+clear_stale_wg_name "$TEST_WG_DIR"
+[ ! -e "$TEST_WG_DIR/vps-desk-wg.name" ]
+[ ! -e "$TEST_WG_DIR/utun10.sock" ]
+printf 'utun10/../evil\n' > "$TEST_WG_DIR/vps-desk-wg.name"
+wg_mode=empty
+! clear_stale_wg_name "$TEST_WG_DIR"
+[ -f "$TEST_WG_DIR/vps-desk-wg.name" ]
+
+wg_job_label=com.vpsdesk.wg
+PLIST_OUT="$TEST_WG_DIR/wg.plist"
+write_wg_launchd_plist "/opt/homebrew/bin/wg-quick" "/var/run/vps-desk-wg/vps-desk-wg.conf" "/var/run/vps-desk-wg/wg-quick.log" "/var/run/vps-desk-wg/wg.done" > "$PLIST_OUT"
+/usr/bin/plutil -lint "$PLIST_OUT" >/dev/null
+/usr/bin/plutil -extract ProgramArguments.2 raw -o - "$PLIST_OUT" | /bin/sh -n
+grep -Fq "<key>AbandonProcessGroup</key>" "$PLIST_OUT"
+grep -Fq "<string>Interactive</string>" "$PLIST_OUT"
+! grep -Fq "EnablePressuredExit" "$PLIST_OUT"
+ESCAPED=$(xml_escape 'a&b<c>d')
+[ "$ESCAPED" = 'a&amp;b&lt;c&gt;d' ]
+"#;
+        let out = std::process::Command::new("/bin/sh")
+            .env("VPS_DESK_TEST_SCRIPT", &path)
+            .args(["-c", harness])
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+
+        assert!(platform::SCRIPT.contains("scrub in on $bridge inet proto tcp all max-mss $max_mss"));
+        assert!(platform::SCRIPT.contains("rdr on $bridge inet proto { udp tcp } from ($bridge:network) to ($bridge) port 53 -> 1.1.1.1 port 53"));
+        assert!(platform::SCRIPT.contains("pass in quick on $bridge inet from ($bridge:network) to any flags any keep state rtable $utun_index"));
+        assert!(platform::SCRIPT.contains("block return in quick on $bridge inet6 all"));
     }
 
     #[cfg(target_os = "windows")]
