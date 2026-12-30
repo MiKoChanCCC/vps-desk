@@ -804,12 +804,16 @@ ifconfig() {
         bridge100) printf 'bridge100: flags=8a63 mtu 1500\n\tinet 192.168.2.1 netmask 0xffffff00 broadcast 192.168.2.255\n' ;;
         bridge101) printf 'bridge101: flags=8a63 mtu 1500\n\tinet 10.20.30.5 netmask 0xfffffc00 broadcast 10.20.31.255\n' ;;
         badmask)   printf 'badmask: flags=8a63 mtu 1500\n\tinet 10.20.30.5 netmask invalid broadcast 10.20.31.255\n' ;;
+        badhex)    printf 'badhex: flags=8a63 mtu 1500\n\tinet 10.20.30.5 netmask 0x123xyz broadcast 10.20.31.255\n' ;;
+        emptyhex)  printf 'emptyhex: flags=8a63 mtu 1500\n\tinet 10.20.30.5 netmask 0x broadcast 10.20.31.255\n' ;;
         none)      printf 'none: flags=8a63 mtu 1500\n\tstatus: active\n' ;;
     esac
 }
 [ "$(iface_ipv4_cidr bridge100)" = "192.168.2.0/24" ]
 [ "$(iface_ipv4_cidr bridge101)" = "10.20.28.0/22" ]
 ! iface_ipv4_cidr badmask
+! iface_ipv4_cidr badhex
+! iface_ipv4_cidr emptyhex
 ! iface_ipv4_cidr none
 
 TEST_WG_DIR=$(mktemp -d)
@@ -839,17 +843,102 @@ printf 'utun10/../evil\n' > "$TEST_WG_DIR/vps-desk-wg.name"
 wg_mode=empty
 ! clear_stale_wg_name "$TEST_WG_DIR"
 [ -f "$TEST_WG_DIR/vps-desk-wg.name" ]
+printf 'utun10\n../evil\n' > "$TEST_WG_DIR/vps-desk-wg.name"
+! clear_stale_wg_name "$TEST_WG_DIR"
+[ -f "$TEST_WG_DIR/vps-desk-wg.name" ]
 
 wg_job_label=com.vpsdesk.wg
 PLIST_OUT="$TEST_WG_DIR/wg.plist"
-write_wg_launchd_plist "/opt/homebrew/bin/wg-quick" "/var/run/vps-desk-wg/vps-desk-wg.conf" "/var/run/vps-desk-wg/wg-quick.log" "/var/run/vps-desk-wg/wg.done" > "$PLIST_OUT"
+write_wg_launchd_plist "/opt/homebrew/bin/wg-quick" "/private/var/run/vps-desk-wg/vps-desk-wg.conf" "/private/var/run/vps-desk-wg/wg-quick.log" "/private/var/run/vps-desk-wg/wg.done" > "$PLIST_OUT"
 /usr/bin/plutil -lint "$PLIST_OUT" >/dev/null
-/usr/bin/plutil -extract ProgramArguments.2 raw -o - "$PLIST_OUT" | /bin/sh -n
-grep -Fq "<key>AbandonProcessGroup</key>" "$PLIST_OUT"
+DECODED_CMD=$(/usr/bin/plutil -extract ProgramArguments.2 raw -o - "$PLIST_OUT")
+printf '%s\n' "$DECODED_CMD" | /bin/sh -n
+printf '%s\n' "$DECODED_CMD" | grep -Fq "umask 077;"
+printf '%s\n' "$DECODED_CMD" | grep -Fq "export PATH="
+printf '%s\n' "$DECODED_CMD" | grep -Fq 'mv -f "$4.tmp" "$4"'
+awk '/<key>AbandonProcessGroup<\/key>/{getline; if ($0 ~ /<false\/>/) found=1} END{exit !found}' "$PLIST_OUT"
 grep -Fq "<string>Interactive</string>" "$PLIST_OUT"
 ! grep -Fq "EnablePressuredExit" "$PLIST_OUT"
 ESCAPED=$(xml_escape 'a&b<c>d')
 [ "$ESCAPED" = 'a&amp;b&lt;c&gt;d' ]
+
+launchd_polls=2
+sleep() { :; }
+launchctl() {
+    case "$1" in
+        bootout) return 0 ;;
+        print)
+            if [ "$launchd_polls" -gt 0 ]; then
+                launchd_polls=$((launchd_polls - 1))
+                return 0
+            fi
+            return 113
+            ;;
+    esac
+}
+bootout_wg_job
+[ "$launchd_polls" -eq 0 ]
+
+CLEANUP_FN=$(awk '/^cleanup\(\)/,/^if \[ "\$action" = stop \]/' "$VPS_DESK_TEST_SCRIPT" | sed '$d')
+eval "$CLEANUP_FN"
+TRACE_LOG="$TEST_WG_DIR/trace.log"
+session="$TEST_WG_DIR/session"
+conf="$session/vps-desk-wg.conf"
+wg_plist="$session/wg.plist"
+wg_log="$session/wg-quick.log"
+wg_done="$session/wg.done"
+anchor=com.apple/vps-desk-wg
+quick="$TEST_WG_DIR/mock-wg-quick"
+cat <<'MOCK' > "$quick"
+#!/bin/sh
+echo "wg-quick $*" >> "$TRACE_LOG"
+exit 0
+MOCK
+chmod +x "$quick"
+export TRACE_LOG
+pfctl() { echo "pfctl $*" >> "$TRACE_LOG"; }
+sysctl() { echo "sysctl $*" >> "$TRACE_LOG"; }
+launchctl() {
+    echo "launchctl $*" >> "$TRACE_LOG"
+    case "$1" in
+        bootout) return 0 ;;
+        print) return 113 ;;
+    esac
+}
+
+# Case 1: Startup timeout (wg.done missing) boots out LaunchDaemon BEFORE wg-quick down
+mkdir -p "$session"
+: > "$TRACE_LOG"
+: > "$session/pf"
+printf '192.168.2.0/24\n' > "$session/bridge_cidr"
+printf '42\n' > "$session/token"
+: > "$session/up"
+: > "$wg_plist"
+: > "$wg_log"
+: > "$wg_done.tmp"
+cleanup
+[ ! -d "$session" ]
+grep -Fq "pfctl -k 192.168.2.0/24" "$TRACE_LOG"
+BOOTOUT_LINE=$(grep -n "^launchctl bootout system/com.vpsdesk.wg$" "$TRACE_LOG" | head -n1 | cut -d: -f1)
+DOWN_LINE=$(grep -n "^wg-quick down " "$TRACE_LOG" | head -n1 | cut -d: -f1)
+[ -n "$BOOTOUT_LINE" ] && [ -n "$DOWN_LINE" ] && [ "$BOOTOUT_LINE" -lt "$DOWN_LINE" ]
+
+# Case 2: Normal stop (wg.done present) runs wg-quick down BEFORE booting out LaunchDaemon
+mkdir -p "$session"
+: > "$TRACE_LOG"
+: > "$session/pf"
+printf '192.168.2.0/24\n' > "$session/bridge_cidr"
+printf '42\n' > "$session/token"
+: > "$session/up"
+printf '0\n' > "$wg_done"
+: > "$wg_plist"
+: > "$wg_log"
+cleanup
+[ ! -d "$session" ]
+grep -Fq "pfctl -k 192.168.2.0/24" "$TRACE_LOG"
+BOOTOUT_LINE=$(grep -n "^launchctl bootout system/com.vpsdesk.wg$" "$TRACE_LOG" | head -n1 | cut -d: -f1)
+DOWN_LINE=$(grep -n "^wg-quick down " "$TRACE_LOG" | head -n1 | cut -d: -f1)
+[ -n "$BOOTOUT_LINE" ] && [ -n "$DOWN_LINE" ] && [ "$DOWN_LINE" -lt "$BOOTOUT_LINE" ]
 "#;
         let out = std::process::Command::new("/bin/sh")
             .env("VPS_DESK_TEST_SCRIPT", &path)
@@ -858,6 +947,8 @@ ESCAPED=$(xml_escape 'a&b<c>d')
             .unwrap();
         assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
 
+        assert!(platform::SCRIPT.contains("pfctl -sn 2>/dev/null | grep -Fq 'rdr-anchor \"com.apple/*\"'"));
+        assert!(platform::SCRIPT.contains("chown root:wheel \"$wg_plist\""));
         assert!(platform::SCRIPT.contains("scrub in on $bridge inet proto tcp all max-mss $max_mss"));
         assert!(platform::SCRIPT.contains("rdr on $bridge inet proto { udp tcp } from ($bridge:network) to ($bridge) port 53 -> 1.1.1.1 port 53"));
         assert!(platform::SCRIPT.contains("pass in quick on $bridge inet from ($bridge:network) to any flags any keep state rtable $utun_index"));
